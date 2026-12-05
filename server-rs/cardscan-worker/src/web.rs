@@ -47,6 +47,7 @@ pub fn app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index_page))
         .route("/health", get(health))
+        .route("/catalogs", get(catalogs))
         .route("/identify", post(identify))
         .layer(DefaultBodyLimit::max(MAX_BYTES + 1024 * 1024))
         .layer(cors)
@@ -92,6 +93,32 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         "catalogs": state.index.catalog_counts(),
     }))
     .into_response()
+}
+
+async fn catalogs(State(state): State<Arc<AppState>>) -> Response {
+    let mut rows: Vec<(&'static str, &'static str, &'static str, usize)> = state
+        .index
+        .catalog_counts()
+        .into_iter()
+        .map(|(id, count)| {
+            // A key without an underscore is a whole game, so it has no language.
+            let (game, language) = id.split_once('_').unwrap_or((id, ""));
+            (id, game, language, count)
+        })
+        .collect();
+    rows.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(b.0)));
+    let catalogs: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, game, language, count)| {
+            json!({
+                "id": id,
+                "game": game,
+                "language": language,
+                "count": count,
+            })
+        })
+        .collect();
+    Json(json!({"catalogs": catalogs})).into_response()
 }
 
 async fn identify(
