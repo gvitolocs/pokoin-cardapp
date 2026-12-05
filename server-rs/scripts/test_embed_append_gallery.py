@@ -1,5 +1,10 @@
-"""Gallery synchronization tests; no embedder or model required."""
+"""Gallery synchronization, and app_embed's pure functions: no embedder, model or session required."""
+import builtins
+import importlib
+import json
+import os
 import random
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -8,6 +13,9 @@ from unittest.mock import patch
 
 import numpy as np
 
+import app_embed
+from app_embed import (PREFIX, TARGETS, build_faces, catalog_output, catalog_pending, image_key, parity_check,
+                       parity_verdict, report_document, report_entry, select_targets)
 from embed_append import gallery_filename, update_gallery
 
 CDN = "https://cdn.pokoin.com/"
@@ -389,6 +397,286 @@ class NothingChangedMeansNothingDifferentTests(unittest.TestCase):
         self.assertGreaterEqual(len(old_eligible), 30)
         self.assertEqual((code, skipped), (0, []))
         self.assertEqual(pick, random.Random(29).sample(old_eligible, 30))
+
+
+REVISION = {
+    "catalogs": [{"id": cid, "cards": {"path": f"{cid}/cards.json", "sha256": f"sha-{cid}"},
+                  "embeddings": {"path": f"{cid}/vectors.f16"}}
+                 for cid in ("pokemon_western", "pokemon_japanese", "pokemon_chinese", "magic_all",
+                             "onepiece_all")]}
+
+
+class TargetSelectionTests(unittest.TestCase):
+    """Which catalogs a run updates: --targets, or the three ids it started with."""
+
+    def test_no_new_flag_still_selects_todays_three_catalogs(self):
+        self.assertEqual(TARGETS, ("pokemon_western", "pokemon_japanese", "pokemon_chinese"))
+        self.assertEqual(select_targets(REVISION, list(TARGETS), set()),
+                         [("pokemon_western", False), ("pokemon_japanese", False), ("pokemon_chinese", False)])
+
+    def test_all_selects_every_catalog_the_revision_lists(self):
+        self.assertEqual([cid for cid, _ in select_targets(REVISION, "all", set())],
+                         ["pokemon_western", "pokemon_japanese", "pokemon_chinese", "magic_all", "onepiece_all"])
+
+    def test_an_explicit_list_keeps_the_order_of_the_revision(self):
+        self.assertEqual(select_targets(REVISION, ["onepiece_all", "pokemon_western"], set()),
+                         [("pokemon_western", False), ("onepiece_all", False)])
+
+    def test_an_id_the_revision_does_not_list_names_that_id(self):
+        with self.assertRaisesRegex(ValueError, "pokemon_korean") as raised:
+            select_targets(REVISION, ["magic_all", "pokemon_korean"], set())
+        self.assertIn("pokemon_korean", str(raised.exception))
+
+    def test_a_pinned_catalog_is_reported_pinned_and_not_selected(self):
+        targets = select_targets(REVISION, "all", {"sha-magic_all"})
+        self.assertEqual([cid for cid, pinned in targets if pinned], ["magic_all"])
+        self.assertEqual([cid for cid, pinned in targets if not pinned],
+                         ["pokemon_western", "pokemon_japanese", "pokemon_chinese", "onepiece_all"])
+
+
+class ParityVerdictTests(unittest.TestCase):
+    """One verdict per catalog, from the codes the check already returned."""
+
+    def test_a_row_that_matches_is_a_pass(self):
+        self.assertEqual(parity_verdict(0, [7, 13]), "pass")
+
+    def test_both_not_enough_rows_codes_are_insufficient(self):
+        self.assertEqual(parity_verdict(2, []), "insufficient")
+        self.assertEqual(parity_verdict(3, []), "insufficient")
+
+    def test_a_drawn_sample_under_the_threshold_is_a_fail(self):
+        self.assertEqual(parity_verdict(2, list(range(30))), "fail")
+
+    def check(self, count, embed_rows, stamp=1000.0):
+        """A parity check of a catalog of `count` rows whose pictures are all older than the stamp."""
+        rows, vectors = app_rows(count), stored_vectors(count)
+        mtimes = {face(i): 900.0 for i in range(count)}
+        return parity_check(rows, vectors, set(), set(), image_key, mtimes.get, stamp, embed_rows, already_unit)
+
+    def test_a_clean_catalog_checks_passes_and_reports_its_worst_rows(self):
+        code, lines, pick, skipped, minimum, ranked = self.check(40, matching_fresh)
+        self.assertEqual(parity_verdict(code, pick), "pass")
+        self.assertEqual((skipped, minimum), ([], 1.0))
+        self.assertEqual([cos for cos, _, _ in ranked], [1.0, 1.0, 1.0])
+
+    def test_a_drifted_embedding_fails_the_catalog(self):
+        code, lines, pick, skipped, minimum, ranked = self.check(40, perturbed_fresh)
+        self.assertEqual((code, parity_verdict(code, pick), minimum), (2, "fail", 0.0))
+        self.assertEqual(len(pick), 30)
+
+    def test_a_catalog_too_small_to_check_is_insufficient_and_names_no_rows(self):
+        code, lines, pick, skipped, minimum, ranked = self.check(10, matching_fresh)
+        self.assertEqual((code, parity_verdict(code, pick)), (2, "insufficient"))
+        self.assertEqual((pick, minimum, ranked), ([], None, []))
+
+
+class FailingCatalogsWriteNothingTests(unittest.TestCase):
+    """A catalog whose parity failed contributes no vector to the run; the others keep theirs."""
+
+    def setUp(self):
+        self.faceless = {"catalog": "magic_all", "id": "12", "append": {"id": "12", "image": ""}, "vector": None}
+        self.replaced = {"catalog": "magic_all", "id": "10", "image": PREFIX + "magic/10_numel.jpg"}
+        self.record = self.replaced, Path("magic/10_numel.jpg")
+
+    def test_a_passing_and_an_insufficient_catalog_write_both_lists(self):
+        for verdict in ("pass", "insufficient"):
+            with self.subTest(verdict=verdict):
+                self.assertEqual(catalog_output(verdict, [self.faceless], [self.record]),
+                                 ([self.faceless], [self.record]))
+
+    def test_a_failing_catalog_writes_nothing(self):
+        self.assertEqual(catalog_output("fail", [self.faceless], [self.record]), ([], []))
+
+    def test_the_other_catalogs_keep_their_rows(self):
+        failing = {"catalog": "magic_all", "id": "20"}, Path("magic/20_numel.jpg")
+        healthy = {"catalog": "onepiece_all", "id": "22"}, Path("onepiece/22_luffy.jpg")
+        embedded = [record for records in (catalog_output("fail", [], [failing])[1],
+                                           catalog_output("pass", [], [healthy])[1]) for record, _ in records]
+        self.assertEqual(embedded, [healthy[0]])
+
+
+class ModelToolsStayLazyTests(unittest.TestCase):
+    """The checked logic is testable because the embedding tools load inside main, not at import."""
+
+    def test_import_needs_neither_onnxruntime_nor_card_cnn(self):
+        blocked = ("onnxruntime", "card_cnn")
+        real_import = builtins.__import__
+
+        def guard(name, *args, **kwargs):
+            if name.split(".")[0] in blocked:
+                raise ImportError(f"{name} is not installed")
+            return real_import(name, *args, **kwargs)
+
+        builtins.__import__ = guard
+        try:
+            importlib.reload(app_embed)
+        finally:
+            builtins.__import__ = real_import
+        for name in blocked:
+            self.assertNotIn(name, sys.modules)
+        self.assertTrue(callable(app_embed.parity_step))
+
+
+class FaceIndexTests(unittest.TestCase):
+    """Other games keep their faces under <objects>/<game>/..., and a key must lead back to that file."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.objects = Path(self.tmp.name)
+
+    def face(self, *parts):
+        """A face file at these --objects-relative parts, returned as the key the index should hold."""
+        path = self.objects.joinpath(*parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"face")
+        return "/".join(parts)
+
+    def test_a_face_of_a_game_folder_is_keyed_by_its_ct_id(self):
+        key = self.face("magic", "6123_shock.jpg")
+        self.assertEqual(build_faces(self.objects), {6123: [key]})
+
+    def test_derivative_paths_are_never_faces(self):
+        kept = self.face("onepiece", "77_luffy.jpg")
+        for parts in (("previews", "88_preview.jpg"),
+                      ("magic", "previews", "89_nested.png"),
+                      ("tcgdex", "90_scan.png"),
+                      ("figure-masks", "91_mask.png"),
+                      ("figure-masks-clean", "92_mask.png"),
+                      ("expansions", "93_set.png"),
+                      ("artist-profiles", "94_portrait.png"),
+                      ("poko-video", "95_clip.jpg"),
+                      ("pokemon", "96_card_homepage.jpg"),
+                      ("97_homepage.png"),
+                      ("magic", "card.jpg"),
+                      ("magic", "98_card.gif"),
+                      ("magic", "99_card")):
+            self.face(*parts)
+        self.assertEqual(build_faces(self.objects), {77: [kept]})
+
+    def test_the_format_preference_of_the_list_before_is_kept(self):
+        for name in ("300_webp.webp", "300_png.png", "300_jpg.jpg", "300_jpeg.jpeg", "300_other.jpg"):
+            self.face("magic", name)
+        self.assertEqual(build_faces(self.objects),
+                         {300: ["magic/300_jpg.jpg", "magic/300_other.jpg", "magic/300_jpeg.jpeg",
+                                "magic/300_png.png", "magic/300_webp.webp"]})
+
+    def test_the_top_level_face_wins_over_the_game_folder_one(self):
+        top = self.face("456_dugtrio.jpg")
+        nested = self.face("magic", "456_dugtrio.jpg")
+        self.assertEqual(build_faces(self.objects)[456], [top, nested])
+
+    def test_a_top_level_face_wins_over_a_deeper_file_of_a_better_format(self):
+        # Only top-level files were read before, so a game folder's copy may not outrank the one it saw.
+        top = self.face("457_porygon.png")
+        nested = self.face("magic", "457_porygon.jpg")
+        self.assertEqual(build_faces(self.objects)[457], [top, nested])
+
+    def test_a_nested_key_resolves_back_to_its_file_and_its_url(self):
+        key = self.face("yugioh", "second-set", "789_card.png")
+        self.assertEqual(build_faces(self.objects)[789], [key])
+        self.assertTrue((self.objects / key).is_file())
+        self.assertEqual(image_key(PREFIX + key), key)
+
+
+class ReportDocumentTests(unittest.TestCase):
+    """--report: one entry per target catalog, in the order the revision lists them."""
+
+    def entries(self):
+        """A run of two catalogs: one checked and embedded, one held back by a pack manifest."""
+        counts = {"replaced": 3, "appended": 1, "no_image_appended": 0, "refreshed": 1}
+        return [("magic_all", report_entry("pass", 0.999812, [(0.999812, "10", "magic/10_numel.jpg")], 2, counts)),
+                ("onepiece_all", report_entry("pinned", None, [], 0, {"pinned": True}))]
+
+    def test_the_document_of_a_two_catalog_run(self):
+        self.assertEqual(report_document(self.entries()), {"catalogs": {
+            "magic_all": {"verdict": "pass", "min_cosine": 0.999812, "skipped": 2,
+                          "worst": [["10", "magic/10_numel.jpg", 0.999812]],
+                          "counts": {"replaced": 3, "appended": 1, "no_image_appended": 0, "refreshed": 1}},
+            "onepiece_all": {"verdict": "pinned", "min_cosine": None, "skipped": 0, "worst": [],
+                             "counts": {"pinned": True}}}})
+
+    def test_the_catalogs_keep_the_order_of_the_revision(self):
+        self.assertEqual(list(report_document(self.entries())["catalogs"]), ["magic_all", "onepiece_all"])
+
+    def test_a_catalog_the_check_never_drew_names_no_rows_and_no_cosine(self):
+        entry = report_entry("insufficient", None, [], 41, {"replaced": 0})
+        self.assertEqual(list(entry), ["verdict", "min_cosine", "worst", "skipped", "counts"])
+        self.assertEqual((entry["min_cosine"], entry["worst"], entry["skipped"]), (None, [], 41))
+
+    def test_the_document_is_json_as_it_is_written(self):
+        written = json.loads(json.dumps(report_document(self.entries())))
+        self.assertEqual(written["catalogs"]["magic_all"]["verdict"], "pass")
+
+
+class CatalogPendingTests(unittest.TestCase):
+    """The records the run writes: a row whose face was found, a picture replaced, a card added."""
+
+    STAMP = 1000000.0
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.objects = Path(self.tmp.name)
+        self.audit = {"magic/20_audited.jpg"}
+        self.face("magic/5_a.jpg", self.STAMP - 1)
+        self.face("magic/4_numel.jpg", self.STAMP - 1)
+        self.face("magic/15_new.jpg", self.STAMP + 1)
+        self.face("magic/20_audited.jpg", self.STAMP - 1)
+        self.face("magic/21_lil.jpg", self.STAMP - 1)
+        self.cat = {"id": "magic_all", "noImagePublicIDs": ["40"]}
+        self.rows = [{"id": "10", "image": PREFIX + "magic/5_a.jpg"},
+                     {"id": "8", "image": ""},
+                     {"id": "30", "image": PREFIX + "magic/15_new.jpg"},
+                     {"id": "40", "image": ""}]
+        self.vectors = stored_vectors(4)
+        self.vectors[[1, 3]] = 0
+        self.faces = build_faces(self.objects)
+        self.meta = [{"ct_id": 21, "catalogs": ["magic_all"], "name": "Lil", "n": "1", "set": "Alpha"},
+                     {"ct_id": 22, "catalogs": ["magic_all"], "name": "Gustaph"}]
+
+    def face(self, key, mtime):
+        path = self.objects / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"face")
+        os.utime(path, (mtime, mtime))
+
+    def mtime_of(self, key):
+        path = self.objects / key
+        return path.stat().st_mtime if path.is_file() else None
+
+    def records(self, verdict="pass"):
+        no_image, pending, counts = catalog_pending("magic_all", self.cat, self.rows, self.vectors, self.faces,
+                                                    self.meta, self.audit, self.objects, self.STAMP, image_key,
+                                                    self.mtime_of)
+        return catalog_output(verdict, no_image, pending), counts
+
+    def test_a_zeroed_row_finds_its_face_in_its_game_folder(self):
+        (_, to_embed), counts = self.records()
+        self.assertEqual(to_embed[0], ({"catalog": "magic_all", "id": "8", "image": PREFIX + "magic/4_numel.jpg"},
+                                       self.objects / "magic/4_numel.jpg"))
+        self.assertEqual(counts["replaced"], 1)
+
+    def test_a_picture_newer_than_the_stamp_is_queued_again(self):
+        (_, to_embed), counts = self.records()
+        self.assertIn("magic/15_new.jpg", [str(path.relative_to(self.objects)) for _, path in to_embed])
+        self.assertEqual(counts["refreshed"], 1)
+
+    def test_an_audited_face_is_not_queued(self):
+        (_, to_embed), _ = self.records()
+        self.assertNotIn("40", [record["id"] for record, _ in to_embed])
+
+    def test_a_new_card_without_a_face_is_written_without_a_vector(self):
+        (to_write, _), counts = self.records()
+        self.assertEqual(to_write, [{"catalog": "magic_all", "id": "44",
+                                     "append": {"id": "44", "name": "Gustaph", "number": None, "set": None,
+                                                "image": ""}, "vector": None}])
+        self.assertEqual(counts, {"replaced": 1, "appended": 2, "no_image_appended": 1, "refreshed": 1})
+
+    def test_a_failing_catalog_holds_back_every_record_it_built(self):
+        (to_write, to_embed), counts = self.records("fail")
+        self.assertEqual((to_write, to_embed), ([], []))
+        self.assertEqual(counts["appended"], 2)
 
 
 if __name__ == "__main__":
