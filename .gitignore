@@ -25,3 +25,11 @@ android/app/src/main/jniLibs/
 android/app/src/main/assets/models/
 android/app/src/main/assets/milo_index/embeddings.bin
 android/app/src/main/assets/bigar_index/
+
+# Secrets never get committed here (docs/SECRETS.md): every .env file is ignored in every
+# directory, so a broad git add cannot stage one. The documented templates stay committable.
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
