@@ -6,8 +6,133 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 import app_embed
-from app_embed import PREFIX, build_faces, image_key
+from app_embed import (PREFIX, TARGETS, build_faces, catalog_output, image_key, parity_check, parity_verdict,
+                       select_targets)
+
+REVISION = {
+    'catalogs': [{'id': cid, 'cards': {'path': f'{cid}/cards.json', 'sha256': f'sha-{cid}'},
+                  'embeddings': {'path': f'{cid}/vectors.f16'}}
+                 for cid in ('pokemon_western', 'pokemon_japanese', 'pokemon_chinese', 'magic_all',
+                             'onepiece_all')]}
+
+
+def catalog_rows(count):
+    """Catalog rows in the shape app_embed reads: a public id and a cdn image URL."""
+    return [{'id': str(2 * i), 'image': PREFIX + f'{2 * i}_card.jpg'} for i in range(count)]
+
+
+def stored_vectors(count):
+    """(count, 128) float16 rows of the unit vector e0, as a catalog embeddings file holds them."""
+    return np.tile(np.eye(128, dtype=np.float16)[0], (count, 1))
+
+
+def agreeing(indices):
+    """An embed_rows stand-in returning e0: a fresh embedding that matches every stored vector."""
+    return np.tile(np.eye(128, dtype=np.float32)[0], (len(indices), 1))
+
+
+def drifting(indices):
+    """An embed_rows stand-in returning e1: cosine 0 against every stored vector."""
+    return np.tile(np.eye(128, dtype=np.float32)[1], (len(indices), 1))
+
+
+def already_unit(vectors):
+    """normalize() stand-in for vectors that are already unit length."""
+    return vectors
+
+
+class TargetSelectionTests(unittest.TestCase):
+    """Which catalogs a run updates: --targets, or the three ids it started with."""
+
+    def test_no_new_flag_still_selects_todays_three_catalogs(self):
+        self.assertEqual(TARGETS, ('pokemon_western', 'pokemon_japanese', 'pokemon_chinese'))
+        self.assertEqual(select_targets(REVISION, list(TARGETS), set()),
+                         [('pokemon_western', False), ('pokemon_japanese', False), ('pokemon_chinese', False)])
+
+    def test_all_selects_every_catalog_the_revision_lists(self):
+        self.assertEqual([cid for cid, _ in select_targets(REVISION, 'all', set())],
+                         ['pokemon_western', 'pokemon_japanese', 'pokemon_chinese', 'magic_all', 'onepiece_all'])
+
+    def test_an_explicit_list_keeps_the_order_of_the_revision(self):
+        self.assertEqual(select_targets(REVISION, ['onepiece_all', 'pokemon_western'], set()),
+                         [('pokemon_western', False), ('onepiece_all', False)])
+
+    def test_an_id_the_revision_does_not_list_names_that_id(self):
+        with self.assertRaisesRegex(ValueError, 'pokemon_korean') as raised:
+            select_targets(REVISION, ['magic_all', 'pokemon_korean'], set())
+        self.assertIn('pokemon_korean', str(raised.exception))
+
+    def test_a_pinned_catalog_is_reported_pinned_and_not_selected(self):
+        targets = select_targets(REVISION, 'all', {'sha-magic_all'})
+        self.assertEqual([cid for cid, pinned in targets if pinned], ['magic_all'])
+        self.assertEqual([cid for cid, pinned in targets if not pinned],
+                         ['pokemon_western', 'pokemon_japanese', 'pokemon_chinese', 'onepiece_all'])
+
+
+class ParityVerdictTests(unittest.TestCase):
+    """One verdict per catalog, from the codes the check already returned."""
+
+    def test_a_row_that_matches_is_a_pass(self):
+        self.assertEqual(parity_verdict(0, [7, 13]), 'pass')
+
+    def test_both_not_enough_rows_codes_are_insufficient(self):
+        self.assertEqual(parity_verdict(2, []), 'insufficient')
+        self.assertEqual(parity_verdict(3, []), 'insufficient')
+
+    def test_a_drawn_sample_under_the_threshold_is_a_fail(self):
+        self.assertEqual(parity_verdict(2, list(range(30))), 'fail')
+
+    def check(self, count, embed_rows, stamp=1000.0):
+        """A parity check of a catalog of `count` rows whose pictures are all older than the stamp."""
+        rows, vectors = catalog_rows(count), stored_vectors(count)
+        mtimes = {f'{2 * i}_card.jpg': 900.0 for i in range(count)}
+        return parity_check(rows, vectors, set(), set(), image_key, mtimes.get, stamp, embed_rows, already_unit)
+
+    def test_a_clean_catalog_checks_passes_and_reports_its_worst_rows(self):
+        code, lines, pick, skipped, minimum, ranked = self.check(40, agreeing)
+        self.assertEqual(parity_verdict(code, pick), 'pass')
+        self.assertEqual((skipped, minimum), ([], 1.0))
+        self.assertEqual([cos for cos, _, _ in ranked], [1.0, 1.0, 1.0])
+
+    def test_a_drifted_embedding_fails_the_catalog(self):
+        code, lines, pick, skipped, minimum, ranked = self.check(40, drifting)
+        self.assertEqual((code, parity_verdict(code, pick), minimum), (2, 'fail', 0.0))
+        self.assertEqual(len(pick), 30)
+
+    def test_a_catalog_too_small_to_check_is_insufficient_and_names_no_rows(self):
+        code, lines, pick, skipped, minimum, ranked = self.check(10, agreeing)
+        self.assertEqual((code, parity_verdict(code, pick)), (2, 'insufficient'))
+        self.assertEqual((pick, minimum, ranked), ([], None, []))
+
+
+class FailingCatalogsWriteNothingTests(unittest.TestCase):
+    """A catalog whose parity failed contributes no vector to the run; the others keep theirs."""
+
+    def setUp(self):
+        self.faceless = {'catalog': 'magic_all', 'id': '12', 'append': {'id': '12', 'image': ''}, 'vector': None}
+        self.replaced = {'catalog': 'magic_all', 'id': '10', 'image': PREFIX + 'magic/10_numel.jpg'}
+        self.record = self.replaced, Path('magic/10_numel.jpg')
+
+    def test_a_passing_and_an_insufficient_catalog_write_both_lists(self):
+        for verdict in ('pass', 'insufficient'):
+            with self.subTest(verdict=verdict):
+                self.assertEqual(catalog_output(verdict, [self.faceless], [self.record]),
+                                 ([self.faceless], [self.record]))
+
+    def test_a_failing_catalog_writes_nothing(self):
+        self.assertEqual(catalog_output('fail', [self.faceless], [self.record]), ([], []))
+
+    def test_the_other_catalogs_keep_their_rows(self):
+        first = {'catalog': 'magic_all', 'id': '20'}, Path('magic/20_numel.jpg')
+        second = {'catalog': 'onepiece_all', 'id': '22'}, Path('onepiece/22_luffy.jpg')
+        written = ([record for record, _ in catalog_output('fail', [], [first])[1]]
+                   + [record for record, _ in catalog_output('pass', [], [second])[1]])
+        self.assertEqual(written, [second[0]])
+        self.assertEqual([record['catalog'] for record, _ in catalog_output('pass', [], [second])[1]],
+                         ['onepiece_all'])
 
 
 class ModelToolsStayLazyTests(unittest.TestCase):

@@ -22,16 +22,15 @@ SKIP = ('previews', 'figure-masks', 'figure-masks-clean', 'tcgdex', 'expansions'
 
 
 def face_order(key):
-    """Rank one card's face files: top level before a game folder, then today's jpg -> png -> webp preference."""
+    """Rank one card's face files: shallowest path first, then today's jpg -> png -> webp preference."""
     file = Path(key)
     return (len(file.parts), FACE_EXTS.index(file.suffix.lower()), key)
 
 
 def build_faces(objects):
-    """ct_id -> objects-relative face files, best first, over every game folder of --objects.
+    """ct_id -> objects-relative face files, best first, from every game folder of --objects.
 
-    Derivative trees (any path component named in SKIP) and *_homepage.* files are not faces, and the
-    top-level file of a ct_id wins over a game folder's, which is what reading only the top level did.
+    A previews component, a SKIP name or a *_homepage.* file marks a derivative, never a face.
     """
     faces = {}
     for dirpath, dirnames, filenames in os.walk(objects):
@@ -124,20 +123,21 @@ def refresh_indices(rows, vectors, noimage, audit, image_key, mtime_of, stamp):
     return comparable_rows(rows, vectors, noimage, audit, image_key, mtime_of, stamp)[1]
 
 
-def parity_step(rows, vectors, noimage, audit, image_key, mtime_of, stamp, embed_rows, normalize,
-                verify=30, seed=29, threshold=0.995, max_skipped_fraction=0.20, stamp_text='none'):
+def parity_check(rows, vectors, noimage, audit, image_key, mtime_of, stamp, embed_rows, normalize,
+                 verify=30, seed=29, threshold=0.995, max_skipped_fraction=0.20, stamp_text='none'):
     """Compare `verify` sampled rows whose picture has not changed with a fresh embedding of the same file.
 
-    Returns (code, lines, pick, skipped); `lines` are (stream, text) pairs for the caller to print.
+    Returns (code, lines, pick, skipped, min cosine, worst rows); `lines` are (stream, text) pairs for the
+    caller to print, and the last two are what the report names for the catalog.
     """
     comparable_all, skipped = comparable_rows(rows, vectors, noimage, audit, image_key, mtime_of, stamp)
     if len(comparable_all) < verify:
-        return 2, [('stderr', 'not enough parity rows')], [], skipped
+        return 2, [('stderr', 'not enough parity rows')], [], skipped, None, []
     changed = set(skipped)
     eligible = [i for i in comparable_all if i not in changed]
     if len(eligible) < verify or len(skipped) > max_skipped_fraction * len(rows):
         refusal = f'parity: not enough unchanged rows: {len(eligible)} eligible, {len(skipped)} skipped'
-        return 3, [('stderr', refusal)], [], skipped
+        return 3, [('stderr', refusal)], [], skipped, None, []
     # Draw exactly as today, then take only the changed rows out and top the count back up with unchanged ones.
     # Redrawing all 30 from the shortened population would drop unchanged rows that failed before the stamp rule.
     rng = random.Random(seed)
@@ -151,10 +151,10 @@ def parity_step(rows, vectors, noimage, audit, image_key, mtime_of, stamp, embed
     fresh = embed_rows(pick)
     cosine = np.sum(fresh * normalize(vectors[pick].astype(np.float32)), axis=1)
     minimum = float(cosine.min())
+    ranked = worst_rows(cosine, [rows[i]['id'] for i in pick], [image_key(rows[i]['image']) for i in pick])
     lines = [('stdout', f'parity n={len(pick)} min={minimum:.6f}'),
              ('stdout', f'parity below 0.995: {sum(1 for v in cosine if float(v) < 0.995)} of {len(pick)}')]
-    for c, row_id, key in worst_rows(cosine, [rows[i]['id'] for i in pick],
-                                     [image_key(rows[i]['image']) for i in pick]):
+    for c, row_id, key in ranked:
         lines.append(('stdout', f'parity row id={row_id} cos={c:.6f} image={key}'))
     skipped_line = f'parity skipped {len(skipped)} changed rows'
     if skipped:
@@ -163,17 +163,111 @@ def parity_step(rows, vectors, noimage, audit, image_key, mtime_of, stamp, embed
     rule = ('a row is skipped only when its image file is newer than the stamp, an image replaced with its old '
             'modification time kept is still compared and may still fail')
     lines.append(('stdout', f'parity stamp {stamp_text}; {rule}'))
-    return (2 if not np.isfinite(minimum) or minimum < threshold else 0), lines, pick, skipped
+    return (2 if not np.isfinite(minimum) or minimum < threshold else 0), lines, pick, skipped, minimum, ranked
+
+
+def parity_step(*args, **kwargs):
+    """parity_check without the report detail: the (code, lines, pick, skipped) the check returned before."""
+    return parity_check(*args, **kwargs)[:4]
+
+
+def parity_verdict(code, pick):
+    """One catalog's parity verdict: pass, insufficient or fail.
+
+    Both too-few-rows refusals leave the sample empty, while a check that drew its rows and found one under
+    the threshold returns the same code 2, so an empty pick tells the two apart.
+    """
+    if code == 0:
+        return 'pass'
+    return 'insufficient' if not pick else 'fail'
+
+
+def select_targets(index, requested, pinned):
+    """The run's catalogs as (id, pinned) pairs in index.json order.
+
+    `requested` is 'all' for every catalog the revision lists, or the catalog ids of --targets; an id the
+    revision does not list is an error naming it. A catalog a pack manifest pins is reported, never embedded.
+    """
+    listed = {cat['id']: cat for cat in index['catalogs']}
+    wanted = list(listed) if requested == 'all' else list(requested)
+    for cid in wanted:
+        if cid not in listed:
+            raise ValueError(f'no such catalog in index.json: {cid}')
+    chosen = set(wanted)
+    return [(cid, listed[cid]['cards']['sha256'] in pinned) for cid in listed if cid in chosen]
+
+
+def catalog_output(verdict, no_image, pending):
+    """What one catalog sends to the output jsonl: nothing when its parity failed, else both record lists."""
+    return ([], []) if verdict == 'fail' else (no_image, pending)
+
+
+def catalog_pending(cid, cat, rows, vectors, faces, meta, audit, objects, stamp, image_key, mtime_of):
+    """(faceless records, (record, file) pairs to embed, today's counts) for one catalog, nothing written."""
+    noimage = set(cat.get('noImagePublicIDs', []))
+    existing = {row['id'] for row in rows}
+    no_image, pending = [], []
+    replaced = appended = missing = refreshed = 0
+    for i, row in enumerate(rows):
+        if row['id'] not in noimage and np.any(vectors[i]):
+            continue
+        k = image_key(row.get('image'))
+        # Rows appended without a face have an empty image until a later daily export.
+        if not k and row['id'].isdigit() and int(row['id']) % 2 == 0:
+            k = next(iter(faces.get(int(row['id']) // 2, [])), '')
+        if k and k not in audit and (objects / k).is_file():
+            pending.append(({'catalog': cid, 'id': row['id'], 'image': PREFIX + k}, objects / k))
+            replaced += 1
+    # Pictures replaced since the catalog's own stamp: its vector no longer describes the file the app
+    # serves, so re-embed them into this revision. Parity skips exactly these rows for the same reason.
+    queued = {record['id'] for record, _ in pending}
+    for i in refresh_indices(rows, vectors, noimage, audit, image_key, mtime_of, stamp):
+        if rows[i]['id'] in queued:
+            continue
+        k = image_key(rows[i].get('image'))
+        pending.append(({'catalog': cid, 'id': rows[i]['id'], 'image': PREFIX + k}, objects / k))
+        queued.add(rows[i]['id'])
+        refreshed += 1
+    # Only cards CardTrader added after the catalog's newest card are appended (blueprint ids grow over
+    # time). Older cards missing from a legacy catalog were left out by its membership rules (World
+    # Championship Decks, starter decks, ...); adding them is a membership change, not a nightly one.
+    newest = max((int(i) // 2 for i in existing if i.isdigit()), default=0)
+    for card in meta:
+        public = str(2 * int(card['ct_id']))
+        if cid not in card.get('catalogs', []) or public in existing or int(card['ct_id']) <= newest:
+            continue
+        existing.add(public)
+        candidates = faces.get(int(card['ct_id']), [])
+        preferred = card.get('image') or ''
+        preferred = image_key(preferred) if preferred.startswith(PREFIX) else preferred
+        k = preferred if preferred in candidates else next(iter(candidates), '')
+        available = bool(k and k not in audit)
+        record = {'catalog': cid, 'id': public,
+                  'append': {'id': public, 'name': card.get('name'), 'number': card.get('n'),
+                             'set': card.get('set'), 'image': PREFIX + k if available else ''}}
+        appended += 1
+        if available:
+            pending.append((record, objects / k))
+        else:
+            record['vector'] = None
+            no_image.append(record)
+            missing += 1
+    return no_image, pending, {'replaced': replaced, 'appended': appended, 'no_image_appended': missing,
+                               'refreshed': refreshed}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ('catalogs', 'objects', 'audit', 'cardmeta', 'out'):
         parser.add_argument('--' + flag, type=Path, required=True)
+    parser.add_argument('--targets', default=','.join(TARGETS),
+                        help='catalog ids to update, or all for every catalog the revision lists')
     parser.add_argument('--verify', type=int, default=30)
     args = parser.parse_args()
     if args.verify < 1:
         parser.error('--verify must be positive')
+    requested = ('all' if args.targets.strip() == 'all'
+                 else [cid.strip() for cid in args.targets.split(',') if cid.strip()])
     index = json.loads((args.catalogs / 'index.json').read_text())
     model = SCANNER / 'runtime/fast-models-cnn/milo.onnx'
     if (hashlib.sha256(model.read_bytes()).hexdigest() != index['model']['onnxSha256']
@@ -204,14 +298,11 @@ def main():
     pinned = set()
     for manifest in (args.catalogs / 'packs').rglob('*manifest*.json'):
         pinned.update(pins(json.loads(manifest.read_text())))
-    catalogs = {}
-    for cat in index['catalogs']:
-        if cat['id'] not in TARGETS:
-            continue
-        cards = json.loads((args.catalogs / cat['cards']['path']).read_text())
-        rows = [dict(zip(cards['fields'], row)) for row in cards['rows']]
-        vectors = np.fromfile(args.catalogs / cat['embeddings']['path'], dtype='<f2').reshape(len(rows), 128)
-        catalogs[cat['id']] = (cat, rows, vectors)
+    try:
+        targets = select_targets(index, requested, pinned)
+    except ValueError as err:
+        parser.error(str(err))
+    by_id = {cat['id']: cat for cat in index['catalogs']}
     stamp, stamp_source = catalog_stamp(args.catalogs, index)
     stamp_text = ('no stamp' if stamp is None else
                   f'{datetime.fromtimestamp(stamp, timezone.utc):%Y-%m-%dT%H:%M:%SZ} from {stamp_source}')
@@ -220,82 +311,46 @@ def main():
         path = args.objects / key
         return path.stat().st_mtime if path.is_file() else None
 
-    cat, rows, vectors = catalogs['pokemon_western']
-    code, lines, _, _ = parity_step(
-        rows, vectors, set(cat.get('noImagePublicIDs', [])), audit, image_key, mtime_of, stamp,
-        lambda indices: embed([args.objects / image_key(rows[i]['image']) for i in indices]),
-        card_cnn.l2_normalize, args.verify, stamp_text=stamp_text)
-    for stream, text in lines:
-        print(text, file=sys.stderr if stream == 'stderr' else sys.stdout, flush=True)
-    if code:
-        return code
     meta = [json.loads(line) for line in args.cardmeta.read_text().splitlines() if line.strip()]
     faces = build_faces(args.objects)
-    counts = {}
+    counts, failed = {}, []
     with args.out.open('x') as out:
-        for cid, (cat, rows, vectors) in catalogs.items():
-            if cat['cards']['sha256'] in pinned:
+        for cid, is_pinned in targets:
+            if is_pinned:
                 counts[cid] = {'pinned': True}
+                print(f'catalog {cid} verdict=pinned', flush=True)
                 continue
-            noimage = set(cat.get('noImagePublicIDs', []))
-            existing = {row['id'] for row in rows}
-            pending, paths = [], []
-            replaced = appended = missing = refreshed = 0
-            for i, row in enumerate(rows):
-                if row['id'] not in noimage and np.any(vectors[i]):
-                    continue
-                k = image_key(row.get('image'))
-                # Rows appended without a face have an empty image until a later daily export.
-                if not k and row['id'].isdigit() and int(row['id']) % 2 == 0:
-                    k = next(iter(faces.get(int(row['id']) // 2, [])), '')
-                if k and k not in audit and (args.objects / k).is_file():
-                    pending.append({'catalog': cid, 'id': row['id'], 'image': PREFIX + k})
-                    paths.append(args.objects / k)
-                    replaced += 1
-            # Pictures replaced since the catalog's own stamp: its vector no longer describes the file the app
-            # serves, so re-embed them into this revision. Parity skips exactly these rows for the same reason.
-            queued = {record['id'] for record in pending}
-            for i in refresh_indices(rows, vectors, noimage, audit, image_key, mtime_of, stamp):
-                if rows[i]['id'] in queued:
-                    continue
-                k = image_key(rows[i].get('image'))
-                pending.append({'catalog': cid, 'id': rows[i]['id'], 'image': PREFIX + k})
-                paths.append(args.objects / k)
-                queued.add(rows[i]['id'])
-                refreshed += 1
-            # Only cards CardTrader added after the catalog's newest card are appended (blueprint ids grow over
-            # time). Older cards missing from a legacy catalog were left out by its membership rules (World
-            # Championship Decks, starter decks, ...); adding them is a membership change, not a nightly one.
-            newest = max((int(i) // 2 for i in existing if i.isdigit()), default=0)
-            for card in meta:
-                public = str(2 * int(card['ct_id']))
-                if cid not in card.get('catalogs', []) or public in existing or int(card['ct_id']) <= newest:
-                    continue
-                existing.add(public)
-                candidates = faces.get(int(card['ct_id']), [])
-                preferred = card.get('image') or ''
-                preferred = image_key(preferred) if preferred.startswith(PREFIX) else preferred
-                k = preferred if preferred in candidates else next(iter(candidates), '')
-                available = bool(k and k not in audit)
-                record = {'catalog': cid, 'id': public,
-                          'append': {'id': public, 'name': card.get('name'), 'number': card.get('n'),
-                                     'set': card.get('set'), 'image': PREFIX + k if available else ''}}
-                appended += 1
-                if available:
-                    pending.append(record)
-                    paths.append(args.objects / k)
-                else:
-                    record['vector'] = None
-                    out.write(json.dumps(record) + '\n')
-                    missing += 1
-            for start in range(0, len(paths), 8):
-                for record, vector in zip(pending[start:start + 8], embed(paths[start:start + 8])):
+            cat = by_id[cid]
+            # One catalog's rows and vectors at a time, so the peak is the largest catalog and never their sum.
+            cards = json.loads((args.catalogs / cat['cards']['path']).read_text())
+            rows = [dict(zip(cards['fields'], row)) for row in cards['rows']]
+            vectors = np.fromfile(args.catalogs / cat['embeddings']['path'], dtype='<f2').reshape(len(rows), 128)
+            del cards
+            code, lines, pick, skipped, _, _ = parity_check(
+                rows, vectors, set(cat.get('noImagePublicIDs', [])), audit, image_key, mtime_of, stamp,
+                lambda indices: embed([args.objects / image_key(rows[i]['image']) for i in indices]),
+                card_cnn.l2_normalize, args.verify, stamp_text=stamp_text)
+            for stream, text in lines:
+                print(text, file=sys.stderr if stream == 'stderr' else sys.stdout, flush=True)
+            verdict = parity_verdict(code, pick)
+            no_image, pending, cat_counts = catalog_pending(cid, cat, rows, vectors, faces, meta, audit,
+                                                            args.objects, stamp, image_key, mtime_of)
+            to_write, to_embed = catalog_output(verdict, no_image, pending)
+            for record in to_write:
+                out.write(json.dumps(record) + '\n')
+            for start in range(0, len(to_embed), 8):
+                batch = to_embed[start:start + 8]
+                for (record, _), vector in zip(batch, embed([path for _, path in batch])):
                     record['vector'] = vector.tolist()
                     out.write(json.dumps(record) + '\n')
-            counts[cid] = {'replaced': replaced, 'appended': appended, 'no_image_appended': missing,
-                           'refreshed': refreshed}
+            if verdict == 'fail':
+                failed.append(cid)
+            counts[cid] = cat_counts
+            print(f'catalog {cid} verdict={verdict}', flush=True)
+            del rows, vectors, no_image, pending, to_write, to_embed
     print(json.dumps(counts), flush=True)
-    return 0
+    # A catalog whose parity failed is the run's failure, reported once the output jsonl is complete.
+    return 2 if failed else 0
 
 
 if __name__ == '__main__':
