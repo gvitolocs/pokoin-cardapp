@@ -60,11 +60,22 @@ def pins(value):
             yield from pins(v)
 
 
+def finite(value):
+    """A cosine as strict JSON holds it: the number when it is finite, null for NaN and the infinities."""
+    return None if value is None or not np.isfinite(value) else value
+
+
 def worst_rows(cosines, ids, images, count=3):
-    """Up to `count` lowest-parity rows as (cosine, row id, image key), worst first; ties by row id."""
-    ranked = sorted(((float(cosine), row_id, image) for cosine, row_id, image in zip(cosines, ids, images)),
-                    key=lambda row: (row[0], row[1]))
-    return ranked[:count]
+    """Up to `count` lowest-parity rows as (cosine, row id, image key): non-finite first, then ascending by id.
+
+    NaN compares false against everything, so it has to be ranked by hand rather than left to sorted().
+    """
+    def rank(row):
+        cosine, row_id, _ = row
+        return (bool(np.isfinite(cosine)), cosine if np.isfinite(cosine) else 0.0, row_id)
+
+    return sorted(((float(cosine), row_id, image) for cosine, row_id, image in zip(cosines, ids, images)),
+                  key=rank)[:count]
 
 
 def image_key(image):
@@ -202,15 +213,39 @@ def catalog_output(verdict, no_image, pending):
     return ([], []) if verdict == 'fail' else (no_image, pending)
 
 
-def report_entry(verdict, minimum, ranked, skipped, counts):
+def report_entry(verdict, minimum, ranked, skipped, counts, error=None):
     """One catalog of the --report document, `ranked` being worst_rows' (cosine, row id, image key) ranking."""
-    return {'verdict': verdict, 'min_cosine': minimum, 'worst': [[row_id, key, cos] for cos, row_id, key in ranked],
-            'skipped': skipped, 'counts': counts}
+    entry = {'verdict': verdict, 'min_cosine': finite(minimum),
+             'worst': [[row_id, key, finite(cos)] for cos, row_id, key in ranked],
+             'skipped': skipped, 'counts': counts}
+    if error is not None:
+        entry['error'] = f'{type(error).__name__}: {error}'
+    return entry
 
 
 def report_document(entries):
     """The --report JSON document: every target catalog's entry, keyed by id in catalog order."""
     return {'catalogs': {cid: entry for cid, entry in entries}}
+
+
+def check_report_path(path):
+    """The --report file needs a directory that is already there and writable, checked before any of the work."""
+    parent = path.parent if str(path.parent) else Path('.')
+    if not parent.is_dir():
+        raise ValueError(f'--report directory is missing: {parent}')
+    if not os.access(parent, os.W_OK):
+        raise ValueError(f'--report directory is not writable: {parent}')
+
+
+def write_report(path, entries):
+    """The report onto its path, complete or not at all: a temp file in its own directory, then renamed."""
+    temporary = path.parent / f'.{path.name}.tmp'
+    try:
+        temporary.write_text(json.dumps(report_document(entries), allow_nan=False) + '\n')
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def catalog_pending(cid, cat, rows, vectors, faces, meta, audit, objects, stamp, image_key, mtime_of):
@@ -364,7 +399,7 @@ def main():
             del rows, vectors, no_image, pending, to_write, to_embed
     print(json.dumps(counts), flush=True)
     if args.report is not None:
-        args.report.write_text(json.dumps(report_document(entries)) + '\n')
+        write_report(args.report, entries)
     # The output jsonl and the report are complete before a failing catalog is reported as the run's failure.
     return 2 if failed else 0
 

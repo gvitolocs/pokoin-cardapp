@@ -14,8 +14,9 @@ from unittest.mock import patch
 import numpy as np
 
 import app_embed
-from app_embed import (PREFIX, TARGETS, build_faces, catalog_output, catalog_pending, image_key, parity_check,
-                       parity_verdict, report_document, report_entry, select_targets)
+from app_embed import (PREFIX, TARGETS, build_faces, catalog_output, catalog_pending, check_report_path,
+                       image_key, parity_check, parity_verdict, report_document, report_entry,
+                       select_targets, worst_rows, write_report)
 from embed_append import gallery_filename, update_gallery
 
 CDN = "https://cdn.pokoin.com/"
@@ -679,5 +680,59 @@ class CatalogPendingTests(unittest.TestCase):
         self.assertEqual(counts["appended"], 2)
 
 
+class StrictReportNumbersTests(unittest.TestCase):
+    """A cosine the model did not mean has to leave the report as null, never as a NaN literal."""
+
+    def test_non_finite_cosines_are_ranked_first_then_ascending_by_id(self):
+        cosines = [0.9, float("nan"), 0.4, float("inf"), 0.4]
+        ranked = worst_rows(cosines, ["5", "7", "3", "9", "1"],
+                            ["e.jpg", "g.jpg", "c.jpg", "i.jpg", "a.jpg"], count=5)
+        self.assertEqual([(bool(np.isfinite(cos)), row_id) for cos, row_id, _ in ranked],
+                         [(False, "7"), (False, "9"), (True, "1"), (True, "3"), (True, "5")])
+        self.assertEqual([cos for cos, _, _ in ranked if np.isfinite(cos)], [0.4, 0.4, 0.9])
+
+    def test_an_entry_holds_null_where_a_cosine_was_not_a_number(self):
+        entry = report_entry("fail", float("nan"),
+                             [(float("nan"), "7", "magic/7.jpg"), (0.9, "5", "magic/5.jpg")], 3, {})
+        self.assertIsNone(entry["min_cosine"])
+        self.assertEqual(entry["worst"], [["7", "magic/7.jpg", None], ["5", "magic/5.jpg", 0.9]])
+
+    def test_the_written_document_needs_no_nan_extension_to_parse(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "report.json"
+        write_report(path, [("magic_all", report_entry("fail", float("inf"), [], 0, {})),
+                            ("onepiece_all", report_entry("pass", 0.999812, [], 0, {}))])
+        parsed = json.loads(path.read_text(), parse_constant=lambda name: self.fail(f"names {name}"))
+        self.assertIsNone(parsed["catalogs"]["magic_all"]["min_cosine"])
+        self.assertEqual(parsed["catalogs"]["onepiece_all"]["min_cosine"], 0.999812)
+
+    def test_the_report_is_renamed_onto_its_path_and_leaves_no_temporary(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "report.json"
+        write_report(path, [("magic_all", report_entry("pass", 1.0, [], 0, {}))])
+        write_report(path, [("magic_all", report_entry("fail", 0.5, [], 0, {}))])
+        self.assertEqual(json.loads(path.read_text())["catalogs"]["magic_all"]["verdict"], "fail")
+        self.assertEqual([file.name for file in path.parent.iterdir()], ["report.json"])
+class ReportPathTests(unittest.TestCase):
+    """--report is checked where a mistake still costs the run nothing."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_a_missing_directory_is_named(self):
+        with self.assertRaisesRegex(ValueError, "no-such-dir"):
+            check_report_path(self.root / "no-such-dir" / "report.json")
+
+    def test_a_directory_that_is_not_writable_is_named(self):
+        with patch("app_embed.os.access", return_value=False):
+            with self.assertRaisesRegex(ValueError, "not writable"):
+                check_report_path(self.root / "report.json")
+
+    def test_a_writable_directory_passes(self):
+        self.assertIsNone(check_report_path(self.root / "report.json"))
 if __name__ == "__main__":
     unittest.main()
