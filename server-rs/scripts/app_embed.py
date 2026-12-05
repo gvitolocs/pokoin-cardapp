@@ -30,7 +30,7 @@ def face_order(key):
 def build_faces(objects):
     """ct_id -> objects-relative face files, best first, from every game folder of --objects.
 
-    A previews component, a SKIP name or a *_homepage.* file marks a derivative, never a face.
+    A previews component, a SKIP name or a file whose stem ends in _homepage marks a derivative, never a face.
     """
     faces = {}
     for dirpath, dirnames, filenames in os.walk(objects):
@@ -39,10 +39,11 @@ def build_faces(objects):
         folder = '' if str(where) == '.' else f'{where}/'
         for name in filenames:
             file = Path(name)
-            if file.suffix.lower() not in FACE_EXTS or '_homepage' in file.stem:
+            if file.suffix.lower() not in FACE_EXTS or file.stem.endswith('_homepage'):
                 continue
             ct = name.split('_', 1)[0]
-            if ct.isdigit():
+            # isdigit() alone is true for superscripts and non-ASCII digits, which int() then refuses.
+            if ct.isascii() and ct.isdigit():
                 faces.setdefault(int(ct), []).append(folder + name)
     for candidates in faces.values():
         candidates.sort(key=face_order)
@@ -323,9 +324,9 @@ def main():
             or index['model']['size'] != 448 or index['model']['dim'] != 128):
         raise SystemExit('catalog model mismatch')
     # The model tools load only for a run that really embeds, so importing this module needs neither.
+    import onnxruntime as ort
     sys.path.insert(0, str(SCANNER / 'training/cardapp'))
     import card_cnn
-    import onnxruntime as ort
     options = ort.SessionOptions()
     options.intra_op_num_threads = 4
     options.inter_op_num_threads = 1

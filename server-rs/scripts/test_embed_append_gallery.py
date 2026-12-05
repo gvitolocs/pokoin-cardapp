@@ -742,5 +742,30 @@ class ReportPathTests(unittest.TestCase):
 
     def test_a_writable_directory_passes(self):
         self.assertIsNone(check_report_path(self.root / "report.json"))
+class FaceNameTests(unittest.TestCase):
+    """Only a stem ending in _homepage names a homepage, and only ASCII digits name a ct_id."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.objects = Path(self.tmp.name) / "objects"
+        self.objects.mkdir()
+
+    def indexed(self, *names):
+        """The objects-relative keys of face files named these, so a name the index refuses shows as absent."""
+        magic = self.objects / "magic"
+        magic.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (magic / name).write_bytes(b"face")
+        return sorted(key for keys in build_faces(self.objects).values() for key in keys)
+
+    def test_homepage_as_a_substring_is_still_a_face(self):
+        self.assertEqual(self.indexed("500_homepage_card.jpg"), ["magic/500_homepage_card.jpg"])
+
+    def test_a_name_that_ends_in_homepage_is_not(self):
+        self.assertEqual(self.indexed("501_homepage.jpg", "502_homepage.png"), [])
+
+    def test_a_name_of_non_ascii_digits_is_ignored_rather_than_raising(self):
+        self.assertEqual(self.indexed("٣_three.jpg", "⁴_four.jpg", "5_card.jpg"), ["magic/5_card.jpg"])
 if __name__ == "__main__":
     unittest.main()
