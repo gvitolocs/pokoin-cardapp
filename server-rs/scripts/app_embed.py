@@ -202,6 +202,17 @@ def catalog_output(verdict, no_image, pending):
     return ([], []) if verdict == 'fail' else (no_image, pending)
 
 
+def report_entry(verdict, minimum, ranked, skipped, counts):
+    """One catalog of the --report document, `ranked` being worst_rows' (cosine, row id, image key) ranking."""
+    return {'verdict': verdict, 'min_cosine': minimum, 'worst': [[row_id, key, cos] for cos, row_id, key in ranked],
+            'skipped': skipped, 'counts': counts}
+
+
+def report_document(entries):
+    """The --report JSON document: every target catalog's entry, keyed by id in catalog order."""
+    return {'catalogs': {cid: entry for cid, entry in entries}}
+
+
 def catalog_pending(cid, cat, rows, vectors, faces, meta, audit, objects, stamp, image_key, mtime_of):
     """(faceless records, (record, file) pairs to embed, today's counts) for one catalog, nothing written."""
     noimage = set(cat.get('noImagePublicIDs', []))
@@ -262,6 +273,7 @@ def main():
         parser.add_argument('--' + flag, type=Path, required=True)
     parser.add_argument('--targets', default=','.join(TARGETS),
                         help='catalog ids to update, or all for every catalog the revision lists')
+    parser.add_argument('--report', type=Path, help='write one JSON document of the per-catalog verdicts here')
     parser.add_argument('--verify', type=int, default=30)
     args = parser.parse_args()
     if args.verify < 1:
@@ -313,11 +325,12 @@ def main():
 
     meta = [json.loads(line) for line in args.cardmeta.read_text().splitlines() if line.strip()]
     faces = build_faces(args.objects)
-    counts, failed = {}, []
+    counts, entries, failed = {}, [], []
     with args.out.open('x') as out:
         for cid, is_pinned in targets:
             if is_pinned:
                 counts[cid] = {'pinned': True}
+                entries.append((cid, report_entry('pinned', None, [], 0, counts[cid])))
                 print(f'catalog {cid} verdict=pinned', flush=True)
                 continue
             cat = by_id[cid]
@@ -326,7 +339,7 @@ def main():
             rows = [dict(zip(cards['fields'], row)) for row in cards['rows']]
             vectors = np.fromfile(args.catalogs / cat['embeddings']['path'], dtype='<f2').reshape(len(rows), 128)
             del cards
-            code, lines, pick, skipped, _, _ = parity_check(
+            code, lines, pick, skipped, minimum, ranked = parity_check(
                 rows, vectors, set(cat.get('noImagePublicIDs', [])), audit, image_key, mtime_of, stamp,
                 lambda indices: embed([args.objects / image_key(rows[i]['image']) for i in indices]),
                 card_cnn.l2_normalize, args.verify, stamp_text=stamp_text)
@@ -346,10 +359,13 @@ def main():
             if verdict == 'fail':
                 failed.append(cid)
             counts[cid] = cat_counts
+            entries.append((cid, report_entry(verdict, minimum, ranked, len(skipped), cat_counts)))
             print(f'catalog {cid} verdict={verdict}', flush=True)
             del rows, vectors, no_image, pending, to_write, to_embed
     print(json.dumps(counts), flush=True)
-    # A catalog whose parity failed is the run's failure, reported once the output jsonl is complete.
+    if args.report is not None:
+        args.report.write_text(json.dumps(report_document(entries)) + '\n')
+    # The output jsonl and the report are complete before a failing catalog is reported as the run's failure.
     return 2 if failed else 0
 
 

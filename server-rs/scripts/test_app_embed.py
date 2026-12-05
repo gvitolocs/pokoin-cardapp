@@ -1,6 +1,7 @@
 """Target selection, parity verdicts, the report document and the face index; no model and no session."""
 import builtins
 import importlib
+import json
 import sys
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ import numpy as np
 
 import app_embed
 from app_embed import (PREFIX, TARGETS, build_faces, catalog_output, image_key, parity_check, parity_verdict,
-                       select_targets)
+                       report_document, report_entry, select_targets)
 
 REVISION = {
     'catalogs': [{'id': cid, 'cards': {'path': f'{cid}/cards.json', 'sha256': f'sha-{cid}'},
@@ -217,6 +218,36 @@ class FaceIndexTests(unittest.TestCase):
         self.assertEqual(build_faces(self.objects)[789], [key])
         self.assertTrue((self.objects / key).is_file())
         self.assertEqual(image_key(PREFIX + key), key)
+
+
+class ReportDocumentTests(unittest.TestCase):
+    """--report: one entry per target catalog, in the order the revision lists them."""
+
+    def entries(self):
+        """A run of two catalogs: one checked and embedded, one held back by a pack manifest."""
+        counts = {'replaced': 3, 'appended': 1, 'no_image_appended': 0, 'refreshed': 1}
+        return [('magic_all', report_entry('pass', 0.999812, [(0.999812, '10', 'magic/10_numel.jpg')], 2, counts)),
+                ('onepiece_all', report_entry('pinned', None, [], 0, {'pinned': True}))]
+
+    def test_the_document_of_a_two_catalog_run(self):
+        self.assertEqual(report_document(self.entries()), {'catalogs': {
+            'magic_all': {'verdict': 'pass', 'min_cosine': 0.999812, 'skipped': 2,
+                          'worst': [['10', 'magic/10_numel.jpg', 0.999812]],
+                          'counts': {'replaced': 3, 'appended': 1, 'no_image_appended': 0, 'refreshed': 1}},
+            'onepiece_all': {'verdict': 'pinned', 'min_cosine': None, 'skipped': 0, 'worst': [],
+                             'counts': {'pinned': True}}}})
+
+    def test_the_catalogs_keep_the_order_of_the_revision(self):
+        self.assertEqual(list(report_document(self.entries())['catalogs']), ['magic_all', 'onepiece_all'])
+
+    def test_a_catalog_the_check_never_drew_names_no_rows_and_no_cosine(self):
+        entry = report_entry('insufficient', None, [], 41, {'replaced': 0})
+        self.assertEqual(list(entry), ['verdict', 'min_cosine', 'worst', 'skipped', 'counts'])
+        self.assertEqual((entry['min_cosine'], entry['worst'], entry['skipped']), (None, [], 41))
+
+    def test_the_document_is_json_as_it_is_written(self):
+        written = json.loads(json.dumps(report_document(self.entries())))
+        self.assertEqual(written['catalogs']['magic_all']['verdict'], 'pass')
 
 
 if __name__ == '__main__':
