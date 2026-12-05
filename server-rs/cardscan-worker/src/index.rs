@@ -147,13 +147,11 @@ impl Index {
         self.routes.iter().map(|(k, v)| (*k, v.len())).collect()
     }
 
-    /// `(label, unknown, row indices)`; unknown ids fall back to all rows.
-    pub fn route(&self, request: Option<&str>) -> (&'static str, bool, &[usize]) {
-        let (label, unknown) = catalog_id(request);
-        if unknown || label == "all" {
-            ("all", unknown, &self.all)
-        } else {
-            (label, false, &self.routes[label])
+    /// `(label, row indices)`, or `None` for a catalog this worker does not serve.
+    pub fn route(&self, request: Option<&str>) -> Option<(&'static str, &[usize])> {
+        match catalog_id(request)? {
+            "all" => Some(("all", &self.all)),
+            label => Some((label, &self.routes[label])),
         }
     }
 

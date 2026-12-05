@@ -99,7 +99,7 @@ pub fn scaled_dimension(d: u32, long: u32) -> (r: u32)
     if n < 1 { 1 } else { n as u32 }
 }
 
-/// Catalog membership is computed at load; unknown/alias ids route to all.
+/// Catalog membership is computed at load; alias ids route to all, and catalog_id refuses unlisted ids.
 pub fn route_rows(member: &Vec<bool>, uncatalogued: &Vec<bool>, all: bool) -> (out: Vec<usize>)
     requires member.len() == uncatalogued.len(),
     ensures forall|j:int| 0 <= j < out.len() ==> out[j] < member.len(),
@@ -198,14 +198,12 @@ pub fn orientation_plan(w: u32, h: u32) -> &'static [Rot] {
 }
 
 pub const CATALOGS: [&str; 3] = ["pokemon_western", "pokemon_japanese", "pokemon_chinese"];
-pub fn catalog_id(request: Option<&str>) -> (&'static str, bool) {
+/// The catalog a request searches: `Some("all")` for every catalog, `Some(id)` for one id in
+/// [`CATALOGS`], and `None` for a catalog this worker does not serve. Matching is case-sensitive.
+pub fn catalog_id(request: Option<&str>) -> Option<&'static str> {
     match request {
-        None | Some("" | "all" | "pokemon") => ("all", false),
-        Some(s) => CATALOGS
-            .iter()
-            .copied()
-            .find(|c| *c == s)
-            .map_or(("all", true), |c| (c, false)),
+        None | Some("" | "all" | "pokemon" | "pokemon_generic") => Some("all"),
+        Some(s) => CATALOGS.iter().copied().find(|c| *c == s),
     }
 }
 
@@ -402,12 +400,27 @@ mod tests {
         assert_eq!(route_rows(&m, &u, false), vec![0, 1]);
         assert_eq!(route_rows(&m, &u, true), vec![0, 1, 2]);
         for a in [None, Some(""), Some("all"), Some("pokemon")] {
-            assert_eq!(catalog_id(a), ("all", false));
+            assert_eq!(catalog_id(a), Some("all"));
         }
-        assert_eq!(
-            catalog_id(Some("pokemon_western")),
-            ("pokemon_western", false)
-        );
-        assert_eq!(catalog_id(Some("typo")), ("all", true));
+        assert_eq!(catalog_id(Some("pokemon_western")), Some("pokemon_western"));
+        assert_eq!(catalog_id(Some("typo")), None);
+    }
+    #[test]
+    fn catalog_ids() {
+        for a in [
+            None,
+            Some(""),
+            Some("all"),
+            Some("pokemon"),
+            Some("pokemon_generic"),
+        ] {
+            assert_eq!(catalog_id(a), Some("all"), "{a:?}");
+        }
+        for id in CATALOGS {
+            assert_eq!(catalog_id(Some(id)), Some(id));
+        }
+        for a in ["typo", "magic_all", "one_piece_singles", "POKEMON_WESTERN"] {
+            assert_eq!(catalog_id(Some(a)), None, "{a}");
+        }
     }
 }

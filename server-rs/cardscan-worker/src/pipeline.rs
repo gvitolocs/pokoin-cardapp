@@ -13,7 +13,6 @@ pub struct IdentifyResult {
     pub hits: Vec<Hit>,
     pub orientations: usize,
     pub catalog: &'static str,
-    pub unknown_catalog: bool,
 }
 
 pub fn run_identify(
@@ -23,7 +22,9 @@ pub fn run_identify(
     top_k: usize,
     catalog: Option<&str>,
 ) -> Result<IdentifyResult, String> {
-    let (label, unknown, rows) = index.route(catalog);
+    let (label, rows) = index
+        .route(catalog)
+        .ok_or_else(|| "unsupported catalog".to_string())?;
     let t0 = Instant::now();
     let boxes = engine.detect(rgb)?;
     let detect_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -49,7 +50,6 @@ pub fn run_identify(
         hits,
         orientations,
         catalog: label,
-        unknown_catalog: unknown,
     })
 }
 
