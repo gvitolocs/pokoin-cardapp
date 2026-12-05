@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import random
 import sys
 from datetime import datetime, timezone
@@ -15,6 +16,38 @@ SCANNER = Path('/home/nez/Projects/Startup/Pokoin/pokoin-scanner')
 
 PREFIX = 'https://cdn.pokoin.com/'
 TARGETS = ('pokemon_western', 'pokemon_japanese', 'pokemon_chinese')
+FACE_EXTS = ('.jpg', '.jpeg', '.png', '.webp')
+# Mirror of const SKIP at server-rs/card-images/src/main.rs:19-27: trees under --objects that hold no card face.
+SKIP = ('previews', 'figure-masks', 'figure-masks-clean', 'tcgdex', 'expansions', 'artist-profiles', 'poko-video')
+
+
+def face_order(key):
+    """Rank one card's face files: top level before a game folder, then today's jpg -> png -> webp preference."""
+    file = Path(key)
+    return (len(file.parts), FACE_EXTS.index(file.suffix.lower()), key)
+
+
+def build_faces(objects):
+    """ct_id -> objects-relative face files, best first, over every game folder of --objects.
+
+    Derivative trees (any path component named in SKIP) and *_homepage.* files are not faces, and the
+    top-level file of a ct_id wins over a game folder's, which is what reading only the top level did.
+    """
+    faces = {}
+    for dirpath, dirnames, filenames in os.walk(objects):
+        dirnames[:] = [d for d in dirnames if d not in SKIP]
+        where = Path(dirpath).relative_to(objects)
+        folder = '' if str(where) == '.' else f'{where}/'
+        for name in filenames:
+            file = Path(name)
+            if file.suffix.lower() not in FACE_EXTS or '_homepage' in file.stem:
+                continue
+            ct = name.split('_', 1)[0]
+            if ct.isdigit():
+                faces.setdefault(int(ct), []).append(folder + name)
+    for candidates in faces.values():
+        candidates.sort(key=face_order)
+    return faces
 
 
 def pins(value):
@@ -197,14 +230,7 @@ def main():
     if code:
         return code
     meta = [json.loads(line) for line in args.cardmeta.read_text().splitlines() if line.strip()]
-    faces = {}
-    for path in sorted(args.objects.iterdir()):
-        if path.is_file() and path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp') and '_homepage' not in path.stem:
-            ct = path.name.split('_', 1)[0]
-            if ct.isdigit():
-                faces.setdefault(int(ct), []).append(path.name)
-    for candidates in faces.values():
-        candidates.sort(key=lambda name: (('.jpg', '.jpeg', '.png', '.webp').index(Path(name).suffix.lower()), name))
+    faces = build_faces(args.objects)
     counts = {}
     with args.out.open('x') as out:
         for cid, (cat, rows, vectors) in catalogs.items():
