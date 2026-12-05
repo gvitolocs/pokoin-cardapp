@@ -1,0 +1,18 @@
+# Gitleaks policy for pokoin-cardapp. See docs/SECRETS.md.
+#
+# Real credentials never live in this repository. Every entry below suppresses a
+# string that is public by construction or a test fixture.
+#
+# gitleaks matches `paths` and `regexes` of one allowlist entry with OR, so
+# adding `regexes` to an entry that already has `paths` does not narrow it: a
+# `paths` entry suppresses every rule over the whole file. Therefore `paths` is
+# used only for data/asset files that cannot hold a credential at all, and code
+# findings are suppressed by `regexTarget = "line"` entries anchored on the
+# surrounding identifier — a real secret elsewhere in the same file (or on a
+# line that does not name that identifier) is still reported.
+
+[extend]
+useDefault = true
+
+# This repository has no allowlist entries yet: the tree scans clean with the
+# default rules, so nothing here is suppressed.
