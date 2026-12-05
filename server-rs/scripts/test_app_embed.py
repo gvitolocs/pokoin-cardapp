@@ -2,6 +2,7 @@
 import builtins
 import importlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -10,8 +11,8 @@ from pathlib import Path
 import numpy as np
 
 import app_embed
-from app_embed import (PREFIX, TARGETS, build_faces, catalog_output, image_key, parity_check, parity_verdict,
-                       report_document, report_entry, select_targets)
+from app_embed import (PREFIX, TARGETS, build_faces, catalog_output, catalog_pending, image_key, parity_check,
+                       parity_verdict, report_document, report_entry, select_targets)
 
 REVISION = {
     'catalogs': [{'id': cid, 'cards': {'path': f'{cid}/cards.json', 'sha256': f'sha-{cid}'},
@@ -127,13 +128,11 @@ class FailingCatalogsWriteNothingTests(unittest.TestCase):
         self.assertEqual(catalog_output('fail', [self.faceless], [self.record]), ([], []))
 
     def test_the_other_catalogs_keep_their_rows(self):
-        first = {'catalog': 'magic_all', 'id': '20'}, Path('magic/20_numel.jpg')
-        second = {'catalog': 'onepiece_all', 'id': '22'}, Path('onepiece/22_luffy.jpg')
-        written = ([record for record, _ in catalog_output('fail', [], [first])[1]]
-                   + [record for record, _ in catalog_output('pass', [], [second])[1]])
-        self.assertEqual(written, [second[0]])
-        self.assertEqual([record['catalog'] for record, _ in catalog_output('pass', [], [second])[1]],
-                         ['onepiece_all'])
+        failing = {'catalog': 'magic_all', 'id': '20'}, Path('magic/20_numel.jpg')
+        healthy = {'catalog': 'onepiece_all', 'id': '22'}, Path('onepiece/22_luffy.jpg')
+        embedded = [record for records in (catalog_output('fail', [], [failing])[1],
+                                           catalog_output('pass', [], [healthy])[1]) for record, _ in records]
+        self.assertEqual(embedded, [healthy[0]])
 
 
 class ModelToolsStayLazyTests(unittest.TestCase):
@@ -248,6 +247,76 @@ class ReportDocumentTests(unittest.TestCase):
     def test_the_document_is_json_as_it_is_written(self):
         written = json.loads(json.dumps(report_document(self.entries())))
         self.assertEqual(written['catalogs']['magic_all']['verdict'], 'pass')
+
+
+class CatalogPendingTests(unittest.TestCase):
+    """The records the run writes: a row whose face was found, a picture replaced, a card added."""
+
+    STAMP = 1000000.0
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.objects = Path(self.tmp.name)
+        self.audit = {'magic/20_audited.jpg'}
+        self.face('magic/5_a.jpg', self.STAMP - 1)
+        self.face('magic/4_numel.jpg', self.STAMP - 1)
+        self.face('magic/15_new.jpg', self.STAMP + 1)
+        self.face('magic/20_audited.jpg', self.STAMP - 1)
+        self.face('magic/21_lil.jpg', self.STAMP - 1)
+        self.cat = {'id': 'magic_all', 'noImagePublicIDs': ['40']}
+        self.rows = [{'id': '10', 'image': PREFIX + 'magic/5_a.jpg'},
+                     {'id': '8', 'image': ''},
+                     {'id': '30', 'image': PREFIX + 'magic/15_new.jpg'},
+                     {'id': '40', 'image': ''}]
+        self.vectors = stored_vectors(4)
+        self.vectors[[1, 3]] = 0
+        self.faces = build_faces(self.objects)
+        self.meta = [{'ct_id': 21, 'catalogs': ['magic_all'], 'name': 'Lil', 'n': '1', 'set': 'Alpha'},
+                     {'ct_id': 22, 'catalogs': ['magic_all'], 'name': 'Gustaph'}]
+
+    def face(self, key, mtime):
+        path = self.objects / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'face')
+        os.utime(path, (mtime, mtime))
+
+    def mtime_of(self, key):
+        path = self.objects / key
+        return path.stat().st_mtime if path.is_file() else None
+
+    def records(self, verdict='pass'):
+        no_image, pending, counts = catalog_pending('magic_all', self.cat, self.rows, self.vectors, self.faces,
+                                                    self.meta, self.audit, self.objects, self.STAMP, image_key,
+                                                    self.mtime_of)
+        return catalog_output(verdict, no_image, pending), counts
+
+    def test_a_zeroed_row_finds_its_face_in_its_game_folder(self):
+        (_, to_embed), counts = self.records()
+        self.assertEqual(to_embed[0], ({'catalog': 'magic_all', 'id': '8', 'image': PREFIX + 'magic/4_numel.jpg'},
+                                       self.objects / 'magic/4_numel.jpg'))
+        self.assertEqual(counts['replaced'], 1)
+
+    def test_a_picture_newer_than_the_stamp_is_queued_again(self):
+        (_, to_embed), counts = self.records()
+        self.assertIn('magic/15_new.jpg', [str(path.relative_to(self.objects)) for _, path in to_embed])
+        self.assertEqual(counts['refreshed'], 1)
+
+    def test_an_audited_face_is_not_queued(self):
+        (_, to_embed), _ = self.records()
+        self.assertNotIn('40', [record['id'] for record, _ in to_embed])
+
+    def test_a_new_card_without_a_face_is_written_without_a_vector(self):
+        (to_write, _), counts = self.records()
+        self.assertEqual(to_write, [{'catalog': 'magic_all', 'id': '44',
+                                     'append': {'id': '44', 'name': 'Gustaph', 'number': None, 'set': None,
+                                                'image': ''}, 'vector': None}])
+        self.assertEqual(counts, {'replaced': 1, 'appended': 2, 'no_image_appended': 1, 'refreshed': 1})
+
+    def test_a_failing_catalog_holds_back_every_record_it_built(self):
+        (to_write, to_embed), counts = self.records('fail')
+        self.assertEqual((to_write, to_embed), ([], []))
+        self.assertEqual(counts['appended'], 2)
 
 
 if __name__ == '__main__':
