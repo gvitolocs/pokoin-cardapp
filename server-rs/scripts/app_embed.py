@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Parity-checked CPU MiloCNN updates for the positional app catalogs."""
+"""Parity-checked CPU MiloCNN updates for the positional app catalogs.
+
+Exit codes: 0 when no catalog failed, 2 for a usage error and 4 when any catalog's verdict is fail,
+refused or error. The output jsonl and the report are complete before code 4 is returned.
+"""
 import argparse
 import hashlib
 import json
@@ -332,6 +336,102 @@ def catalog_pending(cid, cat, rows, vectors, faces, meta, audit, objects, stamp,
                                'refreshed': refreshed}
 
 
+def object_mtime(objects, key):
+    """The modification time of an objects-relative file, or None when it is not there."""
+    path = objects / key
+    return path.stat().st_mtime if path.is_file() else None
+
+
+def l2_normalize(vectors):
+    """Rows scaled to unit length, the numpy form of the card_cnn one main hands run when it has loaded it."""
+    return vectors / np.maximum(np.linalg.norm(vectors, axis=-1, keepdims=True), 1e-12)
+
+
+def catalog_records(cid, cat, rows, vectors, faces, meta, audit, objects, stamp, verdict, embed):
+    """The jsonl text one catalog contributes, built whole so a catalog never appears in it only halfway."""
+    no_image, pending, counts = catalog_pending(cid, cat, rows, vectors, faces, meta, audit, objects, stamp,
+                                                image_key, lambda key: object_mtime(objects, key))
+    to_write, to_embed = catalog_output(verdict, no_image, pending)
+    lines = [json.dumps(record) + '\n' for record in to_write]
+    for start in range(0, len(to_embed), 8):
+        batch = to_embed[start:start + 8]
+        for (record, _), vector in zip(batch, embed([path for _, path in batch])):
+            record['vector'] = vector.tolist()
+            lines.append(json.dumps(record) + '\n')
+    return lines, counts
+
+
+def run(args, embed, normalize=l2_normalize):
+    """Every target catalog in turn, one of them in memory: parity, records, verdicts and the report.
+
+    `embed` turns a list of picture files into (n, 128) float32 vectors, so a whole run is testable without
+    a model. A catalog that cannot be read or embedded is reported as an error and the run moves on, and its
+    lines are written only once it is through, so the jsonl never holds a partial catalog. Returns 0 when no
+    catalog failed, 4 when any verdict is fail, refused or error.
+    """
+    requested, from_default = parse_targets(args.targets)
+    index = json.loads((args.catalogs / 'index.json').read_text())
+    audit = {json.loads(line)['key'] for line in args.audit.read_text().splitlines() if line.strip()}
+    pinned = set()
+    for manifest in (args.catalogs / 'packs').rglob('*manifest*.json'):
+        pinned.update(pins(json.loads(manifest.read_text())))
+    by_id = {cat['id']: cat for cat in index['catalogs']}
+    chosen, absent = wanted_ids(by_id, requested, from_default)
+    stamp, stamp_source = catalog_stamp(args.catalogs, index)
+    stamp_text = ('no stamp' if stamp is None else
+                  f'{datetime.fromtimestamp(stamp, timezone.utc):%Y-%m-%dT%H:%M:%SZ} from {stamp_source}')
+    meta = [json.loads(line) for line in args.cardmeta.read_text().splitlines() if line.strip()]
+    faces = build_faces(args.objects)
+    for cid in absent:
+        print(f'catalog {cid} absent', flush=True)
+    counts, entries, failed = {}, [], 0
+    with args.out.open('x') as out:
+        for cid in chosen:
+            cat = by_id[cid]
+            print(f'catalog {cid}', flush=True)
+            if cat['cards']['sha256'] in pinned:
+                counts[cid] = {'pinned': True}
+                entries.append((cid, report_entry('pinned', None, [], 0, counts[cid])))
+                print(f'catalog {cid} verdict=pinned', flush=True)
+                continue
+            rows = vectors = None
+            error = None
+            minimum, ranked, skipped, cat_counts = None, [], [], {}
+            try:
+                # One catalog's rows and vectors at a time, so the peak is the largest catalog and never their sum.
+                cards = json.loads((args.catalogs / cat['cards']['path']).read_text())
+                rows = [dict(zip(cards['fields'], row)) for row in cards['rows']]
+                vectors = np.fromfile(args.catalogs / cat['embeddings']['path'], dtype='<f2').reshape(len(rows), 128)
+                del cards
+                code, lines, pick, skipped, minimum, ranked = parity_check(
+                    rows, vectors, set(cat.get('noImagePublicIDs', [])), audit, image_key,
+                    lambda key: object_mtime(args.objects, key), stamp,
+                    lambda indices: embed([args.objects / image_key(rows[i]['image']) for i in indices]),
+                    normalize, args.verify, stamp_text=stamp_text)
+                for stream, text in lines:
+                    print(text, file=sys.stderr if stream == 'stderr' else sys.stdout, flush=True)
+                verdict = parity_verdict(code, pick)
+                buffered, cat_counts = catalog_records(cid, cat, rows, vectors, faces, meta, audit,
+                                                       args.objects, stamp, verdict, embed)
+            except Exception as err:
+                error, verdict = err, 'error'
+                minimum, ranked, skipped, cat_counts = None, [], [], {}
+            finally:
+                del rows, vectors
+            if error is None:
+                out.write(''.join(buffered))
+            if verdict in ('fail', 'refused', 'error'):
+                failed += 1
+            counts[cid] = cat_counts
+            entries.append((cid, report_entry(verdict, minimum, ranked, len(skipped), cat_counts, error)))
+            print(f'catalog {cid} verdict={verdict}', flush=True)
+    print(json.dumps(counts), flush=True)
+    if args.report is not None:
+        write_report(args.report, entries)
+    # The output jsonl and the report are complete before a failing catalog is reported as the run's failure.
+    return 4 if failed else 0
+
+
 def argument_parser():
     """The run's flags: its paths, the catalogs to update, the optional report and the parity sample size."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -345,20 +445,23 @@ def argument_parser():
     return parser
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ('catalogs', 'objects', 'audit', 'cardmeta', 'out'):
-        parser.add_argument('--' + flag, type=Path, required=True)
-    parser.add_argument('--targets', default=','.join(TARGETS),
-                        help='catalog ids to update, or all for every catalog the revision lists')
-    parser.add_argument('--report', type=Path, help='write one JSON document of the per-catalog verdicts here')
-    parser.add_argument('--verify', type=int, default=30)
-    args = parser.parse_args()
+def main(argv=None):
+    parser = argument_parser()
+    args = parser.parse_args(argv)
     if args.verify < 1:
         parser.error('--verify must be positive')
-    requested = ('all' if args.targets.strip() == 'all'
-                 else [cid.strip() for cid in args.targets.split(',') if cid.strip()])
+    try:
+        requested, from_default = parse_targets(args.targets)
+        if args.report is not None:
+            check_report_path(args.report)
+    except ValueError as err:
+        parser.error(str(err))
     index = json.loads((args.catalogs / 'index.json').read_text())
+    try:
+        # Checked against the revision here, so a named id the run cannot know costs the model nothing.
+        select_targets(index, requested, default=from_default)
+    except ValueError as err:
+        parser.error(str(err))
     model = SCANNER / 'runtime/fast-models-cnn/milo.onnx'
     if (hashlib.sha256(model.read_bytes()).hexdigest() != index['model']['onnxSha256']
             or index['model']['size'] != 448 or index['model']['dim'] != 128):
@@ -384,67 +487,7 @@ def main():
                 session.run(None, {input_name: np.stack(tensors)})[0], dtype=np.float32)))
         return np.asarray(vectors, dtype=np.float32)
 
-    audit = {json.loads(line)['key'] for line in args.audit.read_text().splitlines() if line.strip()}
-    pinned = set()
-    for manifest in (args.catalogs / 'packs').rglob('*manifest*.json'):
-        pinned.update(pins(json.loads(manifest.read_text())))
-    try:
-        targets = select_targets(index, requested, pinned)
-    except ValueError as err:
-        parser.error(str(err))
-    by_id = {cat['id']: cat for cat in index['catalogs']}
-    stamp, stamp_source = catalog_stamp(args.catalogs, index)
-    stamp_text = ('no stamp' if stamp is None else
-                  f'{datetime.fromtimestamp(stamp, timezone.utc):%Y-%m-%dT%H:%M:%SZ} from {stamp_source}')
-
-    def mtime_of(key):
-        path = args.objects / key
-        return path.stat().st_mtime if path.is_file() else None
-
-    meta = [json.loads(line) for line in args.cardmeta.read_text().splitlines() if line.strip()]
-    faces = build_faces(args.objects)
-    counts, entries, failed = {}, [], []
-    with args.out.open('x') as out:
-        for cid, is_pinned in targets:
-            if is_pinned:
-                counts[cid] = {'pinned': True}
-                entries.append((cid, report_entry('pinned', None, [], 0, counts[cid])))
-                print(f'catalog {cid} verdict=pinned', flush=True)
-                continue
-            cat = by_id[cid]
-            # One catalog's rows and vectors at a time, so the peak is the largest catalog and never their sum.
-            cards = json.loads((args.catalogs / cat['cards']['path']).read_text())
-            rows = [dict(zip(cards['fields'], row)) for row in cards['rows']]
-            vectors = np.fromfile(args.catalogs / cat['embeddings']['path'], dtype='<f2').reshape(len(rows), 128)
-            del cards
-            code, lines, pick, skipped, minimum, ranked = parity_check(
-                rows, vectors, set(cat.get('noImagePublicIDs', [])), audit, image_key, mtime_of, stamp,
-                lambda indices: embed([args.objects / image_key(rows[i]['image']) for i in indices]),
-                card_cnn.l2_normalize, args.verify, stamp_text=stamp_text)
-            for stream, text in lines:
-                print(text, file=sys.stderr if stream == 'stderr' else sys.stdout, flush=True)
-            verdict = parity_verdict(code, pick)
-            no_image, pending, cat_counts = catalog_pending(cid, cat, rows, vectors, faces, meta, audit,
-                                                            args.objects, stamp, image_key, mtime_of)
-            to_write, to_embed = catalog_output(verdict, no_image, pending)
-            for record in to_write:
-                out.write(json.dumps(record) + '\n')
-            for start in range(0, len(to_embed), 8):
-                batch = to_embed[start:start + 8]
-                for (record, _), vector in zip(batch, embed([path for _, path in batch])):
-                    record['vector'] = vector.tolist()
-                    out.write(json.dumps(record) + '\n')
-            if verdict in ('fail', 'refused'):
-                failed.append(cid)
-            counts[cid] = cat_counts
-            entries.append((cid, report_entry(verdict, minimum, ranked, len(skipped), cat_counts)))
-            print(f'catalog {cid} verdict={verdict}', flush=True)
-            del rows, vectors, no_image, pending, to_write, to_embed
-    print(json.dumps(counts), flush=True)
-    if args.report is not None:
-        write_report(args.report, entries)
-    # The output jsonl and the report are complete before a failing catalog is reported as the run's failure.
-    return 2 if failed else 0
+    return run(args, embed, card_cnn.l2_normalize)
 
 
 if __name__ == '__main__':

@@ -1,23 +1,25 @@
-"""Gallery synchronization, and app_embed's pure functions: no embedder, model or session required."""
+"""Gallery synchronization, and app_embed's pure functions and whole runs: no embedder, model or session."""
 import builtins
+import contextlib
 import importlib
+import io
 import json
 import os
 import random
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 
 import app_embed
-from app_embed import (PREFIX, TARGETS, build_faces, catalog_output, catalog_pending, check_report_path,
-                       image_key, parity_check, parity_verdict, report_document, report_entry,
-                       argument_parser, parse_targets, select_targets, wanted_ids,
-                       worst_rows, write_report)
+from app_embed import (PREFIX, TARGETS, argument_parser, build_faces, catalog_output, catalog_pending,
+                       check_report_path, image_key, parse_targets, parity_check, parity_verdict,
+                       report_document, report_entry, run, select_targets, wanted_ids, worst_rows,
+                       write_report)
 from embed_append import gallery_filename, update_gallery
 
 CDN = "https://cdn.pokoin.com/"
@@ -494,8 +496,7 @@ class FailingCatalogsWriteNothingTests(unittest.TestCase):
     def test_a_refused_or_errored_catalog_writes_nothing_either(self):
         for verdict in ("refused", "error"):
             with self.subTest(verdict=verdict):
-                self.assertEqual(catalog_output(verdict, [self.faceless], [self.record]),
-                                 ([], []))
+                self.assertEqual(catalog_output(verdict, [self.faceless], [self.record]), ([], []))
 
     def test_the_other_catalogs_keep_their_rows(self):
         failing = {"catalog": "magic_all", "id": "20"}, Path("magic/20_numel.jpg")
@@ -797,5 +798,211 @@ class TargetArgumentTests(unittest.TestCase):
     def test_all_of_a_revision_absents_nothing(self):
         listed = {cat["id"]: cat for cat in REVISION["catalogs"]}
         self.assertEqual(wanted_ids(listed, "all"), ([cat["id"] for cat in REVISION["catalogs"]], []))
+class RunTests(unittest.TestCase):
+    """Whole runs over a temp revision with a fake embedder: one catalog's failure never reaches the others."""
+
+    ROWS = 60
+    STAMP = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.catalogs, self.objects = self.root / "catalogs", self.root / "objects"
+        (self.catalogs / "packs").mkdir(parents=True)
+        self.audit, self.cardmeta = self.root / "audit.jsonl", self.root / "cardmeta.jsonl"
+        self.audit.write_text("")
+        self.cardmeta.write_text("")
+        self.out = self.root / "out.jsonl"
+        self.report = self.root / "report.json"
+        self.index = {"catalogs": [], "generatedAt": f"{self.STAMP:%Y-%m-%dT%H:%M:%SZ}"}
+
+    def catalog(self, cid, changed=0, wrong_vectors=False):
+        """A catalog of ROWS rows in the revision, `changed` pictures newer than its stamp.
+
+        The two rows a third into the catalog hold no vector but do hold a picture, so the run has records of
+        its own to write; they stay past the newest picture a test marks as replaced.
+        """
+        folder = self.objects / cid
+        folder.mkdir(parents=True)
+        faceless = [self.ROWS // 3, self.ROWS // 3 + 2]
+        vectors = stored_vectors(self.ROWS)
+        vectors[faceless] = 0
+        rows = []
+        for i in range(self.ROWS):
+            path = folder / f"{2 * i}_card.jpg"
+            path.write_bytes(b"face")
+            when = self.STAMP.timestamp() - 60
+            if i < changed:
+                when = (self.STAMP + timedelta(hours=1)).timestamp()
+            os.utime(path, (when, when))
+            rows.append({"id": str(2 * i), "image": PREFIX + f"{cid}/{2 * i}_card.jpg"})
+        (self.catalogs / cid).mkdir()
+        (self.catalogs / cid / "cards.json").write_text(json.dumps(
+            {"fields": ["id", "image"], "rows": [[row["id"], row["image"]] for row in rows]}))
+        blob = vectors[:-1] if wrong_vectors else vectors
+        (self.catalogs / cid / "vectors.f16").write_bytes(np.asarray(blob, dtype="<f2").tobytes())
+        self.index["catalogs"].append({"id": cid, "cards": {"path": f"{cid}/cards.json", "sha256": f"sha-{cid}"},
+                                       "embeddings": {"path": f"{cid}/vectors.f16"}})
+
+    def new_card(self, cid, ct_id, image=None):
+        """A CardTrader card newer than the catalog's newest, faceless unless it names its own picture."""
+        card = {"ct_id": ct_id, "catalogs": [cid], "name": f"Card {ct_id}"}
+        if image is not None:
+            face = self.objects / image
+            face.parent.mkdir(parents=True, exist_ok=True)
+            face.write_bytes(b"face")
+            card["image"] = PREFIX + image
+        with self.cardmeta.open("a") as meta:
+            meta.write(json.dumps(card) + "\n")
+
+    def embed(self, drifting=(), raising=()):
+        """e1 for the pictures of `drifting` catalogs, e0 for every other file, an error for `raising` ones."""
+        def embedder(paths):
+            for path in paths:
+                if path.name in raising:
+                    raise OSError(f"cannot read {path.name}")
+            vectors = np.tile(np.eye(128, dtype=np.float32)[0], (len(paths), 1))
+            for at, path in enumerate(paths):
+                if path.parent.name in drifting:
+                    vectors[at] = np.eye(128, dtype=np.float32)[1]
+            return vectors
+        return embedder
+
+    def arguments(self, targets=None):
+        """The run's flags over the revision built so far, its index.json written last."""
+        (self.catalogs / "index.json").write_text(json.dumps(self.index))
+        argv = ["--catalogs", str(self.catalogs), "--objects", str(self.objects), "--audit", str(self.audit),
+                "--cardmeta", str(self.cardmeta), "--out", str(self.out), "--report", str(self.report)]
+        return argument_parser().parse_args(argv if targets is None else argv + ["--targets", targets])
+
+    def drive(self, args, embed):
+        """run() with all of its output captured, so a test reads the verdicts and the lines in their order."""
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            status = run(args, embed)
+        return status, printed.getvalue().splitlines(), json.loads(self.report.read_text())["catalogs"]
+
+    def written(self):
+        return [json.loads(line) for line in self.out.read_text().splitlines()]
+
+    def test_a_healthy_run_writes_every_catalog_and_exits_zero(self):
+        self.catalog("magic_all")
+        self.catalog("onepiece_all")
+        self.new_card("magic_all", 71)
+        status, lines, report = self.drive(self.arguments(targets="magic_all,onepiece_all"), self.embed())
+        self.assertEqual([entry["verdict"] for entry in report.values()], ["pass", "pass"])
+        self.assertEqual(status, 0)
+        self.assertEqual({record["catalog"] for record in self.written()}, {"magic_all", "onepiece_all"})
+        faceless = [record for record in self.written() if record["id"] == "142"]
+        self.assertEqual([(record["catalog"], record["vector"]) for record in faceless], [("magic_all", None)])
+        self.assertTrue(all(len(record["vector"]) == 128 for record in self.written() if record["vector"]))
+        self.assertEqual(lines[-1], json.dumps({cid: report[cid]["counts"] for cid in report}))
+
+    def test_the_first_catalog_failing_parity_leaves_the_second_whole(self):
+        self.catalog("magic_all")
+        self.catalog("onepiece_all")
+        status, lines, report = self.drive(self.arguments(targets="magic_all,onepiece_all"),
+                                           self.embed(drifting=("magic_all",)))
+        self.assertEqual(status, 4)
+        self.assertEqual([(report[cid]["verdict"], report[cid]["min_cosine"]) for cid in report],
+                         [("fail", 0.0), ("pass", 1.0)])
+        self.assertEqual([record["catalog"] for record in self.written()], ["onepiece_all"] * 2)
+        self.assertEqual(len(report["magic_all"]["worst"]), 3)
+
+    def test_a_catalog_of_too_few_rows_is_insufficient_and_still_written(self):
+        self.ROWS = 10
+        self.catalog("magic_all")
+        status, lines, report = self.drive(self.arguments(targets="magic_all"), self.embed())
+        self.assertEqual((status, report["magic_all"]["verdict"]), (0, "insufficient"))
+        self.assertEqual(report["magic_all"]["min_cosine"], None)
+        self.assertEqual([record["catalog"] for record in self.written()], ["magic_all"] * 2)
+
+    def test_a_bulk_change_of_more_than_a_fifth_of_the_rows_is_refused_and_unwritten(self):
+        self.catalog("magic_all", changed=15)
+        self.catalog("onepiece_all")
+        status, lines, report = self.drive(self.arguments(targets="magic_all,onepiece_all"), self.embed())
+        self.assertEqual((status, report["magic_all"]["verdict"]), (4, "refused"))
+        self.assertEqual(report["magic_all"]["skipped"], 15)
+        self.assertEqual(report["onepiece_all"]["verdict"], "pass")
+        self.assertEqual([record["catalog"] for record in self.written()], ["onepiece_all"] * 2)
+
+    def test_a_refused_catalog_is_refused_before_the_report_names_a_row(self):
+        self.catalog("magic_all", changed=15)
+        status, lines, report = self.drive(self.arguments(targets="magic_all"), self.embed())
+        self.assertEqual(report["magic_all"]["worst"], [])
+        self.assertIn("catalog magic_all verdict=refused", lines)
+
+    def test_a_vectors_file_of_the_wrong_size_is_an_error_and_the_other_catalog_is_written(self):
+        self.catalog("magic_all", wrong_vectors=True)
+        self.catalog("onepiece_all")
+        status, lines, report = self.drive(self.arguments(targets="magic_all,onepiece_all"), self.embed())
+        self.assertEqual((status, report["magic_all"]["verdict"]), (4, "error"))
+        self.assertIn("ValueError: ", report["magic_all"]["error"])
+        self.assertEqual(report["magic_all"], {"verdict": "error", "min_cosine": None, "worst": [], "skipped": 0,
+                                              "counts": {}, "error": report["magic_all"]["error"]})
+        self.assertEqual([record["catalog"] for record in self.written()], ["onepiece_all"] * 2)
+        self.assertIn("catalog magic_all verdict=error", lines)
+
+    def test_a_catalog_that_fails_while_embedding_writes_no_line_of_it(self):
+        self.catalog("magic_all")
+        self.new_card("magic_all", 70, image="magic_all/70_poison.jpg")
+        self.new_card("magic_all", 71)
+        self.catalog("onepiece_all")
+        status, lines, report = self.drive(self.arguments(targets="magic_all,onepiece_all"),
+                                          self.embed(raising=("70_poison.jpg",)))
+        self.assertEqual((status, report["magic_all"]["verdict"]), (4, "error"))
+        self.assertEqual(report["magic_all"]["error"], "OSError: cannot read 70_poison.jpg")
+        self.assertEqual([record["catalog"] for record in self.written()], ["onepiece_all"] * 2)
+
+    def test_a_non_finite_cosine_is_null_in_the_report_and_never_written_as_nan(self):
+        self.catalog("magic_all")
+        status, lines, _ = self.drive(self.arguments(targets="magic_all"),
+                                      lambda paths: np.full((len(paths), 128), np.nan, dtype=np.float32))
+        parsed = json.loads(self.report.read_text(), parse_constant=lambda name: self.fail(f"names {name}"))
+        entry = parsed["catalogs"]["magic_all"]
+        self.assertEqual((status, entry["verdict"]), (4, "fail"))
+        self.assertIsNone(entry["min_cosine"])
+        self.assertEqual([row[2] for row in entry["worst"]], [None, None, None])
+
+    def test_a_pinned_catalog_is_reported_and_never_embedded(self):
+        self.catalog("magic_all")
+        self.catalog("onepiece_all")
+        (self.catalogs / "packs" / "a-manifest.json").write_text(json.dumps({"catalog_sha256": "sha-magic_all"}))
+        status, lines, report = self.drive(self.arguments(targets="all"), self.embed())
+        self.assertEqual([(cid, entry["verdict"]) for cid, entry in report.items()],
+                         [("magic_all", "pinned"), ("onepiece_all", "pass")])
+        self.assertEqual((status, [record["catalog"] for record in self.written()]),
+                         (0, ["onepiece_all"] * 2))
+        self.assertIn("catalog magic_all verdict=pinned", lines)
+
+    def test_the_default_targets_run_skips_an_id_the_revision_does_not_list(self):
+        self.catalog("pokemon_japanese")
+        self.catalog("pokemon_chinese")
+        status, lines, report = self.drive(self.arguments(), self.embed())
+        self.assertEqual((status, list(report)), (0, ["pokemon_japanese", "pokemon_chinese"]))
+        self.assertEqual(lines[0], "catalog pokemon_western absent")
+        self.assertNotIn("verdict", lines[0])
+
+    def test_the_name_of_a_catalog_comes_before_the_lines_about_it(self):
+        self.catalog("magic_all", changed=15)
+        self.catalog("onepiece_all")
+        status, lines, report = self.drive(self.arguments(targets="magic_all,onepiece_all"), self.embed())
+        named, verdict = lines.index("catalog magic_all"), lines.index("catalog magic_all verdict=refused")
+        refusal = next(at for at, text in enumerate(lines) if text.startswith("parity: not enough unchanged rows"))
+        self.assertLess(named, refusal)
+        self.assertLess(refusal, verdict)
+        self.assertLess(lines.index("catalog onepiece_all"), lines.index("catalog onepiece_all verdict=pass"))
+        self.assertEqual([cid for cid in report], ["magic_all", "onepiece_all"])
+
+    def test_a_run_without_a_report_path_writes_the_jsonl_and_nothing_else(self):
+        self.catalog("magic_all")
+        args = self.arguments(targets="magic_all")
+        args.report = None
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            status = run(args, self.embed())
+        self.assertEqual((status, len(self.written())), (0, 2))
+        self.assertFalse(self.report.exists())
 if __name__ == "__main__":
     unittest.main()
