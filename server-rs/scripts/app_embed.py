@@ -196,19 +196,46 @@ def parity_verdict(code, pick):
     return 'insufficient' if not pick else 'fail'
 
 
-def select_targets(index, requested, pinned):
+def parse_targets(value):
+    """--targets as (what was asked for, whether it came from the default): absent names today's three ids.
+
+    An empty selection, from '' or ',', names no catalog and is an error.
+    """
+    if value is None:
+        return list(TARGETS), True
+    if value.strip() == 'all':
+        return 'all', False
+    ids = [cid.strip() for cid in value.split(',') if cid.strip()]
+    if not ids:
+        raise ValueError('--targets names no catalog')
+    return ids, False
+
+
+def wanted_ids(listed, requested, default=False):
+    """(the requested ids in revision order, the ones the revision does not list) for 'all' or a list of ids.
+
+    An id a revision does not list is an error naming it, except for the default ids of an absent --targets:
+    the run before the flag existed simply never saw one, so it is skipped rather than refused.
+    """
+    if requested == 'all':
+        absent, chosen = [], set(listed)
+    else:
+        absent = [cid for cid in requested if cid not in listed]
+        if absent and not default:
+            raise ValueError(f'no such catalog in index.json: {absent[0]}')
+        chosen = set(requested)
+    return [cid for cid in listed if cid in chosen], absent
+
+
+def select_targets(index, requested, pinned=(), default=False):
     """The run's catalogs as (id, pinned) pairs in index.json order.
 
     `requested` is 'all' for every catalog the revision lists, or the catalog ids of --targets; an id the
     revision does not list is an error naming it. A catalog a pack manifest pins is reported, never embedded.
     """
     listed = {cat['id']: cat for cat in index['catalogs']}
-    wanted = list(listed) if requested == 'all' else list(requested)
-    for cid in wanted:
-        if cid not in listed:
-            raise ValueError(f'no such catalog in index.json: {cid}')
-    chosen = set(wanted)
-    return [(cid, listed[cid]['cards']['sha256'] in pinned) for cid in listed if cid in chosen]
+    chosen = wanted_ids(listed, requested, default)[0]
+    return [(cid, listed[cid]['cards']['sha256'] in pinned) for cid in chosen]
 
 
 def catalog_output(verdict, no_image, pending):
@@ -303,6 +330,19 @@ def catalog_pending(cid, cat, rows, vectors, faces, meta, audit, objects, stamp,
             missing += 1
     return no_image, pending, {'replaced': replaced, 'appended': appended, 'no_image_appended': missing,
                                'refreshed': refreshed}
+
+
+def argument_parser():
+    """The run's flags: its paths, the catalogs to update, the optional report and the parity sample size."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ('catalogs', 'objects', 'audit', 'cardmeta', 'out'):
+        parser.add_argument('--' + flag, type=Path, required=True)
+    parser.add_argument('--targets', default=None,
+                        help='catalog ids to update, or all for every catalog the revision lists '
+                             f'(default {",".join(TARGETS)}; one it does not list is skipped, another is an error)')
+    parser.add_argument('--report', type=Path, help='write one JSON document of the per-catalog verdicts here')
+    parser.add_argument('--verify', type=int, default=30)
+    return parser
 
 
 def main():

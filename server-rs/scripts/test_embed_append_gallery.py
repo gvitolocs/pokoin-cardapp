@@ -16,7 +16,8 @@ import numpy as np
 import app_embed
 from app_embed import (PREFIX, TARGETS, build_faces, catalog_output, catalog_pending, check_report_path,
                        image_key, parity_check, parity_verdict, report_document, report_entry,
-                       select_targets, worst_rows, write_report)
+                       argument_parser, parse_targets, select_targets, wanted_ids,
+                       worst_rows, write_report)
 from embed_append import gallery_filename, update_gallery
 
 CDN = "https://cdn.pokoin.com/"
@@ -767,5 +768,34 @@ class FaceNameTests(unittest.TestCase):
 
     def test_a_name_of_non_ascii_digits_is_ignored_rather_than_raising(self):
         self.assertEqual(self.indexed("٣_three.jpg", "⁴_four.jpg", "5_card.jpg"), ["magic/5_card.jpg"])
+class TargetArgumentTests(unittest.TestCase):
+    """--targets as the parser hands it to the run, before the model is worth a byte."""
+
+    def test_no_flag_selects_todays_three_ids_as_the_default(self):
+        args = argument_parser().parse_args(["--catalogs", "c", "--objects", "o", "--audit", "a",
+                                            "--cardmeta", "m", "--out", "out"])
+        self.assertIsNone(args.targets)
+        self.assertEqual(parse_targets(args.targets), (list(TARGETS), True))
+
+    def test_all_and_a_list_of_ids_are_named_explicitly(self):
+        self.assertEqual(parse_targets(" all "), ("all", False))
+        self.assertEqual(parse_targets("magic_all, onepiece_all ,"), (["magic_all", "onepiece_all"], False))
+
+    def test_a_selection_naming_no_catalog_is_an_error(self):
+        for text in ("", ",", " , "):
+            with self.subTest(targets=text):
+                with self.assertRaisesRegex(ValueError, "no catalog"):
+                    parse_targets(text)
+
+    def test_a_default_id_the_revision_lacks_is_absent_while_a_named_one_is_an_error(self):
+        listed = {cat["id"]: cat for cat in REVISION["catalogs"]}
+        self.assertEqual(wanted_ids(listed, ["magic_all", "pokemon_korean"], default=True),
+                         (["magic_all"], ["pokemon_korean"]))
+        with self.assertRaisesRegex(ValueError, "pokemon_korean"):
+            wanted_ids(listed, ["magic_all", "pokemon_korean"])
+
+    def test_all_of_a_revision_absents_nothing(self):
+        listed = {cat["id"]: cat for cat in REVISION["catalogs"]}
+        self.assertEqual(wanted_ids(listed, "all"), ([cat["id"] for cat in REVISION["catalogs"]], []))
 if __name__ == "__main__":
     unittest.main()
