@@ -81,7 +81,6 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         .unwrap_or_default();
     Json(json!({
         "ok": true,
-        "host": "nezopt",
         "n": state.index.n(),
         "no_image": state.index.no_image(),
         "identity": "ct_id",
@@ -199,13 +198,8 @@ async fn identify(
         match state.gate.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
-                return Json(json!({
-                    "ok": true,
-                    "busy": true,
-                    "identity": "ct_id",
-                    "host": "nezopt",
-                }))
-                .into_response()
+                let busy = json!({"ok": true, "busy": true, "identity": "ct_id"});
+                return Json(busy).into_response();
             }
         }
     } else {
@@ -288,7 +282,6 @@ async fn identify(
 
     Json(json!({
         "ok": true,
-        "host": "nezopt",
         "identity": "ct_id",
         "detect_ms": rounded(result.detect_ms, 1),
         "identify_ms": rounded(result.identify_ms, 1),

@@ -72,7 +72,7 @@ async fn health_shape_and_catalog_counts() {
     assert_eq!(response.status(), StatusCode::OK);
     let v = body_json(response).await;
     assert_eq!(v["ok"], true);
-    assert_eq!(v["host"], "nezopt");
+    assert!(v.get("host").is_none());
     assert_eq!(v["n"], 3);
     assert_eq!(v["no_image"], 0);
     assert_eq!(v["identity"], "ct_id");
@@ -297,10 +297,56 @@ fn zero_rows_never_match_in_any_route() {
     assert_eq!(index.no_image(), 1);
     // Negative similarity would otherwise put the zero row first.
     let query = vec![-1.0; 128];
-    for request in [None, Some("all"), Some("typo"), Some("pokemon_western"), Some("pokemon_japanese"), Some("pokemon_chinese")] {
+    for request in [
+        None,
+        Some("all"),
+        Some("typo"),
+        Some("pokemon_western"),
+        Some("pokemon_japanese"),
+        Some("pokemon_chinese"),
+    ] {
         let rows = index.route(request).2;
         assert!(!rows.contains(&1));
         let hits = index.search(&query, index.cards.len(), rows);
         assert!(hits.iter().all(|hit| hit.card.ct_id != "2"));
     }
+}
+
+/// Removes its directory on drop, so a failing assertion still cleans up.
+struct DirGuard(PathBuf);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn png_bytes() -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+#[tokio::test]
+async fn busy_identify_reply_has_no_host() {
+    let dir = DirGuard(temp_dir("busy"));
+    let state = state(dir.0.clone());
+    let _held = state.gate.clone().try_acquire_owned().unwrap();
+    let (content_type, body) = multipart(Some(&png_bytes()));
+    let response = app(state)
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/identify?live=true")
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v = body_json(response).await;
+    assert_eq!(v, json!({"ok": true, "busy": true, "identity": "ct_id"}));
+    assert!(v.get("host").is_none());
 }
