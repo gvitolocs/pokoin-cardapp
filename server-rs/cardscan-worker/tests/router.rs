@@ -8,7 +8,7 @@ use cardscan_worker::config::Config;
 use cardscan_worker::index::{Card, Index};
 use cardscan_worker::web::{app, AppState};
 use http_body_util::BodyExt;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tower::ServiceExt;
 
 fn card(ct: &str, catalogs: &[&str]) -> Card {
@@ -85,6 +85,64 @@ async fn health_shape_and_catalog_counts() {
     assert_eq!(v["catalogs"]["pokemon_japanese"], 2);
     assert_eq!(v["catalogs"]["pokemon_chinese"], 1);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn catalogs_lists_rows_by_count_then_id() {
+    let dir = temp_dir("catalogs");
+    let response = app(state(dir.clone()))
+        .oneshot(Request::get("/catalogs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    let v = body_json(response).await;
+    assert_eq!(
+        v["catalogs"],
+        json!([
+            {"id": "pokemon_japanese", "game": "pokemon", "language": "japanese", "count": 2},
+            {"id": "pokemon_western", "game": "pokemon", "language": "western", "count": 2},
+            {"id": "pokemon_chinese", "game": "pokemon", "language": "chinese", "count": 1},
+        ])
+    );
+}
+
+#[tokio::test]
+async fn catalogs_lists_zero_count_catalogs() {
+    let cards = vec![
+        card("1", &["pokemon_western"]),
+        card("2", &["pokemon_japanese"]),
+    ];
+    let mut raw = vec![0f32; 2 * 128];
+    raw[0] = 1.0;
+    raw[128] = 1.0;
+    let index = Index::from_parts(cards, raw, 128).unwrap();
+    let dir = temp_dir("catalogs-zero");
+    let cfg = Config {
+        bind: IpAddr::from([127, 0, 0, 1]),
+        port: 0,
+        threads: 1,
+        web: dir.clone(),
+        index: PathBuf::from("cdn_milo_test"),
+        milo: PathBuf::from("milo.onnx"),
+        yolo: PathBuf::from("yolo.onnx"),
+    };
+    let response = app(AppState::new(cfg, index, None))
+        .oneshot(Request::get("/catalogs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v = body_json(response).await;
+    assert_eq!(
+        v["catalogs"],
+        json!([
+            {"id": "pokemon_japanese", "game": "pokemon", "language": "japanese", "count": 1},
+            {"id": "pokemon_western", "game": "pokemon", "language": "western", "count": 1},
+            {"id": "pokemon_chinese", "game": "pokemon", "language": "chinese", "count": 0},
+        ])
+    );
 }
 
 #[tokio::test]
