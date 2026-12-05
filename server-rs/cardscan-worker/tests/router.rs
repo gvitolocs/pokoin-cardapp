@@ -72,7 +72,7 @@ async fn health_shape_and_catalog_counts() {
     assert_eq!(response.status(), StatusCode::OK);
     let v = body_json(response).await;
     assert_eq!(v["ok"], true);
-    assert_eq!(v["host"], "nezopt");
+    assert!(v.get("host").is_none());
     assert_eq!(v["n"], 3);
     assert_eq!(v["no_image"], 0);
     assert_eq!(v["identity"], "ct_id");
@@ -232,15 +232,14 @@ async fn identify_errors_match_fastapi() {
 #[test]
 fn catalog_routing_keeps_uncatalogued_rows() {
     let index = fake_index();
-    assert_eq!(index.route(None).0, "all");
-    assert_eq!(index.route(None).2, &[0, 1, 2]);
-    assert_eq!(index.route(Some("")).0, "all");
-    assert_eq!(index.route(Some("pokemon")).0, "all");
-    assert_eq!(index.route(Some("pokemon_western")).2, &[0, 2]);
-    assert_eq!(index.route(Some("pokemon_japanese")).2, &[1, 2]);
-    assert_eq!(index.route(Some("pokemon_chinese")).2, &[2]);
-    let (label, unknown, rows) = index.route(Some("typo"));
-    assert_eq!((label, unknown, rows), ("all", true, &[0, 1, 2][..]));
+    assert_eq!(index.route(None).unwrap().0, "all");
+    assert_eq!(index.route(None).unwrap().1, &[0, 1, 2]);
+    assert_eq!(index.route(Some("")).unwrap().0, "all");
+    assert_eq!(index.route(Some("pokemon")).unwrap().0, "all");
+    assert_eq!(index.route(Some("pokemon_western")).unwrap().1, &[0, 2]);
+    assert_eq!(index.route(Some("pokemon_japanese")).unwrap().1, &[1, 2]);
+    assert_eq!(index.route(Some("pokemon_chinese")).unwrap().1, &[2]);
+    assert!(index.route(Some("typo")).is_none());
 }
 
 #[tokio::test]
@@ -297,10 +296,160 @@ fn zero_rows_never_match_in_any_route() {
     assert_eq!(index.no_image(), 1);
     // Negative similarity would otherwise put the zero row first.
     let query = vec![-1.0; 128];
-    for request in [None, Some("all"), Some("typo"), Some("pokemon_western"), Some("pokemon_japanese"), Some("pokemon_chinese")] {
-        let rows = index.route(request).2;
+    for request in [
+        None,
+        Some("all"),
+        Some("pokemon_western"),
+        Some("pokemon_japanese"),
+        Some("pokemon_chinese"),
+    ] {
+        let rows = index.route(request).unwrap().1;
         assert!(!rows.contains(&1));
         let hits = index.search(&query, index.cards.len(), rows);
         assert!(hits.iter().all(|hit| hit.card.ct_id != "2"));
+    }
+}
+
+/// Removes its directory on drop, so a failing assertion still cleans up.
+struct DirGuard(PathBuf);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn png_bytes() -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+#[tokio::test]
+async fn busy_identify_reply_has_no_host() {
+    let dir = DirGuard(temp_dir("busy"));
+    let state = state(dir.0.clone());
+    let _held = state.gate.clone().try_acquire_owned().unwrap();
+    let (content_type, body) = multipart(Some(&png_bytes()));
+    let response = app(state)
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/identify?live=true")
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v = body_json(response).await;
+    assert_eq!(v, json!({"ok": true, "busy": true, "identity": "ct_id"}));
+    assert!(v.get("host").is_none());
+}
+
+async fn post_raw(
+    state: Arc<AppState>,
+    uri: &str,
+    body: Option<(String, Vec<u8>)>,
+) -> axum::response::Response {
+    let mut request = Request::builder().method(Method::POST).uri(uri);
+    let body = match body {
+        Some((content_type, bytes)) => {
+            request = request.header(header::CONTENT_TYPE, content_type);
+            Body::from(bytes)
+        }
+        None => Body::empty(),
+    };
+    app(state)
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn catalog_ids_listed(state: Arc<AppState>) -> Value {
+    let response = app(state)
+        .oneshot(Request::get("/catalogs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let ids: Vec<Value> = body_json(response).await["catalogs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect();
+    Value::Array(ids)
+}
+
+#[tokio::test]
+async fn unlisted_catalog_is_refused_with_the_listed_ids() {
+    let dir = DirGuard(temp_dir("unlisted"));
+    let state = state(dir.0.clone());
+    let listed = catalog_ids_listed(state.clone()).await;
+    assert_eq!(
+        listed,
+        json!(["pokemon_japanese", "pokemon_western", "pokemon_chinese"])
+    );
+    for catalog in [
+        "magic_all",
+        "one_piece_english",
+        "nosuch_catalog",
+        "POKEMON_WESTERN",
+    ] {
+        let uri = format!("/identify?catalog={catalog}");
+        let response = post_raw(state.clone(), &uri, Some(multipart(Some(&png_bytes())))).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{catalog}");
+        let v = body_json(response).await;
+        assert_eq!(
+            v,
+            json!({"detail": "unsupported catalog", "catalogs": listed})
+        );
+    }
+}
+
+#[tokio::test]
+async fn unlisted_catalog_is_refused_before_the_body_is_read() {
+    let dir = DirGuard(temp_dir("unlisted-nobody"));
+    let state = state(dir.0.clone());
+    // No content type and no body: without the catalog check this is a 422.
+    let response = post_raw(state.clone(), "/identify?catalog=magic_all", None).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["detail"], "unsupported catalog");
+    // A multipart body with no file field is refused the same way.
+    let response = post_raw(
+        state.clone(),
+        "/identify?catalog=magic_all",
+        Some(multipart(None)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["detail"], "unsupported catalog");
+}
+
+#[tokio::test]
+async fn served_catalogs_pass_the_check() {
+    let dir = DirGuard(temp_dir("served"));
+    let state = state(dir.0.clone());
+    // No models are loaded here, so a request that passes every check ends in this 500.
+    for query in [
+        "",
+        "?catalog=",
+        "?catalog=all",
+        "?catalog=pokemon",
+        "?catalog=pokemon_generic",
+        "?catalog=pokemon_western",
+        "?catalog=pokemon_japanese",
+        "?catalog=pokemon_chinese",
+    ] {
+        let uri = format!("/identify{query}");
+        let response = post_raw(state.clone(), &uri, Some(multipart(Some(&png_bytes())))).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{query}"
+        );
+        let v = body_json(response).await;
+        assert_eq!(v, json!({"detail": "models not loaded"}), "{query}");
     }
 }

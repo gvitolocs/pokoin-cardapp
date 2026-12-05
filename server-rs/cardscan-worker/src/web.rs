@@ -8,7 +8,7 @@ use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use cardscan_core::{clamp_top_k, rounded};
+use cardscan_core::{catalog_id, clamp_top_k, rounded};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
@@ -81,7 +81,6 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         .unwrap_or_default();
     Json(json!({
         "ok": true,
-        "host": "nezopt",
         "n": state.index.n(),
         "no_image": state.index.no_image(),
         "identity": "ct_id",
@@ -95,9 +94,9 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
-async fn catalogs(State(state): State<Arc<AppState>>) -> Response {
-    let mut rows: Vec<(&'static str, &'static str, &'static str, usize)> = state
-        .index
+/// `(id, game, language, count)` rows, most cards first, then by id.
+fn catalog_rows(index: &Index) -> Vec<(&'static str, &'static str, &'static str, usize)> {
+    let mut rows: Vec<(&'static str, &'static str, &'static str, usize)> = index
         .catalog_counts()
         .into_iter()
         .map(|(id, count)| {
@@ -107,7 +106,11 @@ async fn catalogs(State(state): State<Arc<AppState>>) -> Response {
         })
         .collect();
     rows.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(b.0)));
-    let catalogs: Vec<Value> = rows
+    rows
+}
+
+async fn catalogs(State(state): State<Arc<AppState>>) -> Response {
+    let catalogs: Vec<Value> = catalog_rows(&state.index)
         .into_iter()
         .map(|(id, game, language, count)| {
             json!({
@@ -151,6 +154,15 @@ async fn identify(
         },
     };
     let catalog = query.get("catalog").cloned();
+    if catalog_id(catalog.as_deref()).is_none() {
+        // Refused before the upload is read; the requested string is not echoed back.
+        let ids: Vec<&str> = catalog_rows(&state.index)
+            .into_iter()
+            .map(|row| row.0)
+            .collect();
+        let body = json!({"detail": "unsupported catalog", "catalogs": ids});
+        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+    }
     let top_k = clamp_top_k(top_k, live);
 
     let mut multipart = match multipart {
@@ -199,13 +211,8 @@ async fn identify(
         match state.gate.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
-                return Json(json!({
-                    "ok": true,
-                    "busy": true,
-                    "identity": "ct_id",
-                    "host": "nezopt",
-                }))
-                .into_response()
+                let busy = json!({"ok": true, "busy": true, "identity": "ct_id"});
+                return Json(busy).into_response();
             }
         }
     } else {
@@ -239,10 +246,6 @@ async fn identify(
         Ok(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e),
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-
-    if result.unknown_catalog {
-        eprintln!("warning: unknown catalog, searched all rows");
-    }
 
     let hits: Vec<Value> = result
         .hits
@@ -288,7 +291,6 @@ async fn identify(
 
     Json(json!({
         "ok": true,
-        "host": "nezopt",
         "identity": "ct_id",
         "detect_ms": rounded(result.detect_ms, 1),
         "identify_ms": rounded(result.identify_ms, 1),
