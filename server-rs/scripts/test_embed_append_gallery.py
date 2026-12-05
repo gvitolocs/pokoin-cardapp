@@ -441,9 +441,11 @@ class ParityVerdictTests(unittest.TestCase):
     def test_a_row_that_matches_is_a_pass(self):
         self.assertEqual(parity_verdict(0, [7, 13]), "pass")
 
-    def test_both_not_enough_rows_codes_are_insufficient(self):
+    def test_a_catalog_too_small_for_the_sample_is_insufficient(self):
         self.assertEqual(parity_verdict(2, []), "insufficient")
-        self.assertEqual(parity_verdict(3, []), "insufficient")
+
+    def test_a_bulk_change_too_large_to_sample_is_refused(self):
+        self.assertEqual(parity_verdict(3, []), "refused")
 
     def test_a_drawn_sample_under_the_threshold_is_a_fail(self):
         self.assertEqual(parity_verdict(2, list(range(30))), "fail")
@@ -487,6 +489,12 @@ class FailingCatalogsWriteNothingTests(unittest.TestCase):
 
     def test_a_failing_catalog_writes_nothing(self):
         self.assertEqual(catalog_output("fail", [self.faceless], [self.record]), ([], []))
+
+    def test_a_refused_or_errored_catalog_writes_nothing_either(self):
+        for verdict in ("refused", "error"):
+            with self.subTest(verdict=verdict):
+                self.assertEqual(catalog_output(verdict, [self.faceless], [self.record]),
+                                 ([], []))
 
     def test_the_other_catalogs_keep_their_rows(self):
         failing = {"catalog": "magic_all", "id": "20"}, Path("magic/20_numel.jpg")

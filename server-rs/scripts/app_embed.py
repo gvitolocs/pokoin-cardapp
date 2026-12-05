@@ -183,13 +183,15 @@ def parity_step(*args, **kwargs):
 
 
 def parity_verdict(code, pick):
-    """One catalog's parity verdict: pass, insufficient or fail.
+    """One catalog's parity verdict: pass, insufficient, refused or fail.
 
-    Both too-few-rows refusals leave the sample empty, while a check that drew its rows and found one under
-    the threshold returns the same code 2, so an empty pick tells the two apart.
+    Code 3 is the bulk-change refusal, whose rows were never drawn. Code 2 is both a catalog too small to
+    check and a check that found a row under the threshold, so an empty pick tells the two apart.
     """
     if code == 0:
         return 'pass'
+    if code == 3:
+        return 'refused'
     return 'insufficient' if not pick else 'fail'
 
 
@@ -209,8 +211,8 @@ def select_targets(index, requested, pinned):
 
 
 def catalog_output(verdict, no_image, pending):
-    """What one catalog sends to the output jsonl: nothing when its parity failed, else both record lists."""
-    return ([], []) if verdict == 'fail' else (no_image, pending)
+    """What one catalog sends to the output jsonl: nothing when parity failed or was refused, else both lists."""
+    return ([], []) if verdict in ('fail', 'refused', 'error') else (no_image, pending)
 
 
 def report_entry(verdict, minimum, ranked, skipped, counts, error=None):
@@ -391,7 +393,7 @@ def main():
                 for (record, _), vector in zip(batch, embed([path for _, path in batch])):
                     record['vector'] = vector.tolist()
                     out.write(json.dumps(record) + '\n')
-            if verdict == 'fail':
+            if verdict in ('fail', 'refused'):
                 failed.append(cid)
             counts[cid] = cat_counts
             entries.append((cid, report_entry(verdict, minimum, ranked, len(skipped), cat_counts)))
