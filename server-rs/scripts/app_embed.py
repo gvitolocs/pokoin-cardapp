@@ -10,11 +10,8 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-import onnxruntime as ort
 
 SCANNER = Path('/home/nez/Projects/Startup/Pokoin/pokoin-scanner')
-sys.path.insert(0, str(SCANNER / 'training/cardapp'))
-import card_cnn
 
 PREFIX = 'https://cdn.pokoin.com/'
 TARGETS = ('pokemon_western', 'pokemon_japanese', 'pokemon_chinese')
@@ -149,6 +146,10 @@ def main():
     if (hashlib.sha256(model.read_bytes()).hexdigest() != index['model']['onnxSha256']
             or index['model']['size'] != 448 or index['model']['dim'] != 128):
         raise SystemExit('catalog model mismatch')
+    # The model tools load only for a run that really embeds, so importing this module needs neither.
+    sys.path.insert(0, str(SCANNER / 'training/cardapp'))
+    import card_cnn
+    import onnxruntime as ort
     options = ort.SessionOptions()
     options.intra_op_num_threads = 4
     options.inter_op_num_threads = 1
