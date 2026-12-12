@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Parity-checked CPU MiloCNN updates for the positional app catalogs.
 
+A catalog is refused only when parity cannot be proved: fewer than --verify of its comparable rows are
+unchanged. A large changed share on its own refuses nothing, because those rows are exactly the ones that
+need a new vector; a run names one as a bulk change and embeds and writes it like any other catalog.
+
 Exit codes: 0 when no catalog failed, 2 for a usage error and 4 when any catalog's verdict is fail,
 refused or error. The output jsonl and the report are complete before code 4 is returned.
 """
@@ -23,6 +27,11 @@ TARGETS = ('pokemon_western', 'pokemon_japanese', 'pokemon_chinese')
 FACE_EXTS = ('.jpg', '.jpeg', '.png', '.webp')
 # Mirror of const SKIP at server-rs/card-images/src/main.rs:19-27: trees under --objects that hold no card face.
 SKIP = ('previews', 'figure-masks', 'figure-masks-clean', 'tcgdex', 'expansions', 'artist-profiles', 'poko-video')
+# A run refuses a catalog only when it cannot prove parity at all, so it lets parity_check skip every row.
+# parity_check keeps its own 0.20 default for callers that pass nothing.
+RUN_MAX_SKIPPED_FRACTION = float('inf')
+# More than this share of a catalog's rows skipped as changed is a bulk change a run names on stdout.
+BULK_CHANGE_FRACTION = 0.20
 
 
 def face_order(key):
@@ -190,8 +199,10 @@ def parity_step(*args, **kwargs):
 def parity_verdict(code, pick):
     """One catalog's parity verdict: pass, insufficient, refused or fail.
 
-    Code 3 is the bulk-change refusal, whose rows were never drawn. Code 2 is both a catalog too small to
-    check and a check that found a row under the threshold, so an empty pick tells the two apart.
+    Code 3 is the refusal, whose rows were never drawn: a run reaches it only when fewer than --verify of a
+    catalog's comparable rows are unchanged, since a bulk change on its own is proved by the rows it leaves.
+    Code 2 is both a catalog too small to check and a check that found a row under the threshold, so an
+    empty pick tells the two apart.
     """
     if code == 0:
         return 'pass'
@@ -247,11 +258,17 @@ def catalog_output(verdict, no_image, pending):
     return ([], []) if verdict in ('fail', 'refused', 'error') else (no_image, pending)
 
 
-def report_entry(verdict, minimum, ranked, skipped, counts, error=None):
-    """One catalog of the --report document, `ranked` being worst_rows' (cosine, row id, image key) ranking."""
+def report_entry(verdict, minimum, ranked, skipped, counts, error=None, bulk_change=None):
+    """One catalog of the --report document, `ranked` being worst_rows' (cosine, row id, image key) ranking.
+
+    `bulk_change` is named by a run for every catalog it checked, and a catalog it never checked reports no
+    such key at all.
+    """
     entry = {'verdict': verdict, 'min_cosine': finite(minimum),
              'worst': [[row_id, key, finite(cos)] for cos, row_id, key in ranked],
              'skipped': skipped, 'counts': counts}
+    if bulk_change is not None:
+        entry['bulk_change'] = bulk_change
     if error is not None:
         entry['error'] = f'{type(error).__name__}: {error}'
     return entry
@@ -397,25 +414,31 @@ def run(args, embed, normalize=l2_normalize):
             rows = vectors = None
             error = None
             minimum, ranked, skipped, cat_counts = None, [], [], {}
+            row_count, bulk_change = 0, None
             try:
                 # One catalog's rows and vectors at a time, so the peak is the largest catalog and never their sum.
                 cards = json.loads((args.catalogs / cat['cards']['path']).read_text())
                 rows = [dict(zip(cards['fields'], row)) for row in cards['rows']]
                 vectors = np.fromfile(args.catalogs / cat['embeddings']['path'], dtype='<f2').reshape(len(rows), 128)
                 del cards
+                row_count = len(rows)
                 code, lines, pick, skipped, minimum, ranked = parity_check(
                     rows, vectors, set(cat.get('noImagePublicIDs', [])), audit, image_key,
                     lambda key: object_mtime(args.objects, key), stamp,
                     lambda indices: embed([args.objects / image_key(rows[i]['image']) for i in indices]),
-                    normalize, args.verify, stamp_text=stamp_text)
+                    normalize, args.verify, max_skipped_fraction=RUN_MAX_SKIPPED_FRACTION,
+                    stamp_text=stamp_text)
                 for stream, text in lines:
                     print(text, file=sys.stderr if stream == 'stderr' else sys.stdout, flush=True)
                 verdict = parity_verdict(code, pick)
                 buffered, cat_counts = catalog_records(cid, cat, rows, vectors, faces, meta, audit,
                                                        args.objects, stamp, verdict, embed)
+                # A bulk change is proved by the unchanged rows it leaves, so only a passing parity names it.
+                bulk_change = verdict == 'pass' and len(skipped) > BULK_CHANGE_FRACTION * row_count
             except Exception as err:
                 error, verdict = err, 'error'
                 minimum, ranked, skipped, cat_counts = None, [], [], {}
+                bulk_change = None
             finally:
                 del rows, vectors
             if error is None:
@@ -423,7 +446,11 @@ def run(args, embed, normalize=l2_normalize):
             if verdict in ('fail', 'refused', 'error'):
                 failed += 1
             counts[cid] = cat_counts
-            entries.append((cid, report_entry(verdict, minimum, ranked, len(skipped), cat_counts, error)))
+            if bulk_change:
+                print(f'catalog {cid} bulk change: {len(skipped)} of {row_count} rows', flush=True)
+            entry = report_entry(verdict, minimum, ranked, len(skipped), cat_counts, error,
+                                 bulk_change=bulk_change)
+            entries.append((cid, entry))
             print(f'catalog {cid} verdict={verdict}', flush=True)
     print(json.dumps(counts), flush=True)
     if args.report is not None:

@@ -918,17 +918,56 @@ class RunTests(unittest.TestCase):
         self.assertEqual(report["magic_all"]["min_cosine"], None)
         self.assertEqual([record["catalog"] for record in self.written()], ["magic_all"] * 2)
 
-    def test_a_bulk_change_of_more_than_a_fifth_of_the_rows_is_refused_and_unwritten(self):
-        self.catalog("magic_all", changed=15)
+    def test_a_bulk_change_of_two_fifths_of_the_rows_is_named_and_written(self):
+        # 24 of 60 rows are newer than the stamp and the two rows holding no vector are among them, so 22 are
+        # skipped and 36 unchanged ones are left for the sample: parity passes and the changed rows are written.
+        self.catalog("magic_all", changed=24)
         self.catalog("onepiece_all")
         status, lines, report = self.drive(self.arguments(targets="magic_all,onepiece_all"), self.embed())
-        self.assertEqual((status, report["magic_all"]["verdict"]), (4, "refused"))
-        self.assertEqual(report["magic_all"]["skipped"], 15)
+        entry = report["magic_all"]
+        self.assertEqual((status, entry["verdict"], entry["skipped"]), (0, "pass", 22))
+        self.assertIs(entry["bulk_change"], True)
+        self.assertIs(report["onepiece_all"]["bulk_change"], False)
+        named = lines.index("catalog magic_all bulk change: 22 of 60 rows")
+        self.assertLess(named, lines.index("catalog magic_all verdict=pass"))
+        written = {record["id"] for record in self.written() if record["catalog"] == "magic_all"}
+        self.assertEqual(written, {str(2 * i) for i in range(24)})
+
+    def test_a_bulk_change_whose_parity_fails_is_a_fail_and_writes_nothing(self):
+        self.catalog("magic_all", changed=24)
+        self.catalog("onepiece_all")
+        status, lines, report = self.drive(self.arguments(targets="magic_all,onepiece_all"),
+                                          self.embed(drifting=("magic_all",)))
+        entry = report["magic_all"]
+        self.assertEqual((status, entry["verdict"], entry["min_cosine"]), (4, "fail", 0.0))
+        self.assertIs(entry["bulk_change"], False)
         self.assertEqual(report["onepiece_all"]["verdict"], "pass")
         self.assertEqual([record["catalog"] for record in self.written()], ["onepiece_all"] * 2)
+        self.assertFalse([text for text in lines if "bulk change" in text])
+
+    def test_a_bulk_change_of_every_row_is_refused_and_unwritten(self):
+        # A stamp that leaves no unchanged row proves nothing, so the catalog is refused and writes nothing.
+        self.catalog("magic_all", changed=self.ROWS)
+        self.catalog("onepiece_all")
+        status, lines, report = self.drive(self.arguments(targets="magic_all,onepiece_all"), self.embed())
+        entry = report["magic_all"]
+        self.assertEqual((status, entry["verdict"], entry["skipped"]), (4, "refused", 58))
+        self.assertIs(entry["bulk_change"], False)
+        self.assertEqual(report["onepiece_all"]["verdict"], "pass")
+        self.assertEqual([record["catalog"] for record in self.written()], ["onepiece_all"] * 2)
+        self.assertIn("catalog magic_all verdict=refused", lines)
+
+    def test_a_change_of_a_few_rows_is_not_named_a_bulk_change(self):
+        self.catalog("magic_all", changed=3)
+        status, lines, report = self.drive(self.arguments(targets="magic_all"), self.embed())
+        entry = report["magic_all"]
+        self.assertEqual((status, entry["verdict"], entry["skipped"]), (0, "pass", 3))
+        self.assertIs(entry["bulk_change"], False)
+        self.assertFalse([text for text in lines if "bulk change" in text])
 
     def test_a_refused_catalog_is_refused_before_the_report_names_a_row(self):
-        self.catalog("magic_all", changed=15)
+        # 43 of 60 rows skipped leave 15 unchanged, under the 30 the sample needs, so the catalog is refused.
+        self.catalog("magic_all", changed=45)
         status, lines, report = self.drive(self.arguments(targets="magic_all"), self.embed())
         self.assertEqual(report["magic_all"]["worst"], [])
         self.assertIn("catalog magic_all verdict=refused", lines)
@@ -985,7 +1024,7 @@ class RunTests(unittest.TestCase):
         self.assertNotIn("verdict", lines[0])
 
     def test_the_name_of_a_catalog_comes_before_the_lines_about_it(self):
-        self.catalog("magic_all", changed=15)
+        self.catalog("magic_all", changed=self.ROWS)
         self.catalog("onepiece_all")
         status, lines, report = self.drive(self.arguments(targets="magic_all,onepiece_all"), self.embed())
         named, verdict = lines.index("catalog magic_all"), lines.index("catalog magic_all verdict=refused")
