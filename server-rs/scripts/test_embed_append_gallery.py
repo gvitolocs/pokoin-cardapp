@@ -918,6 +918,23 @@ class RunTests(unittest.TestCase):
         self.assertEqual(report["magic_all"]["min_cosine"], None)
         self.assertEqual([record["catalog"] for record in self.written()], ["magic_all"] * 2)
 
+    def test_a_catalog_with_no_rows_is_an_error_and_writes_nothing(self):
+        # A revision that holds no row for a catalog was never vectorised, so it is an error, not a small catalog.
+        self.catalog("magic_all")
+        (self.catalogs / "empty_all").mkdir()
+        (self.catalogs / "empty_all" / "cards.json").write_text(
+            json.dumps({"fields": ["id", "image"], "rows": []}))
+        self.index["catalogs"].append({"id": "empty_all",
+                                       "cards": {"path": "empty_all/cards.json", "sha256": "sha-empty_all"},
+                                       "embeddings": {"path": "empty_all/vectors.f16"}})
+        status, lines, report = self.drive(self.arguments(targets="magic_all,empty_all"), self.embed())
+        self.assertEqual((status, report["empty_all"]["verdict"]), (4, "error"))
+        self.assertIn("no rows", report["empty_all"]["error"])
+        self.assertEqual(report["empty_all"]["counts"], {})
+        self.assertEqual(report["magic_all"]["verdict"], "pass")
+        self.assertEqual([record["catalog"] for record in self.written()], ["magic_all"] * 2)
+        self.assertIn("catalog empty_all verdict=error", lines)
+
     def test_a_bulk_change_of_two_fifths_of_the_rows_is_named_and_written(self):
         # 24 of 60 rows are newer than the stamp and the two rows holding no vector are among them, so 22 are
         # skipped and 36 unchanged ones are left for the sample: parity passes and the changed rows are written.

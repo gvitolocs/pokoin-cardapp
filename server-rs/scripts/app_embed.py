@@ -419,6 +419,9 @@ def run(args, embed, normalize=l2_normalize):
                 # One catalog's rows and vectors at a time, so the peak is the largest catalog and never their sum.
                 cards = json.loads((args.catalogs / cat['cards']['path']).read_text())
                 rows = [dict(zip(cards['fields'], row)) for row in cards['rows']]
+                # No row is not a catalog too small to check: nothing was ever vectorised, so nothing can be proved.
+                if not rows:
+                    raise ValueError('the live revision holds no rows for this catalog')
                 vectors = np.fromfile(args.catalogs / cat['embeddings']['path'], dtype='<f2').reshape(len(rows), 128)
                 del cards
                 row_count = len(rows)
