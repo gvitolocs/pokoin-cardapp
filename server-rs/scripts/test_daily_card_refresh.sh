@@ -35,6 +35,12 @@ EOF
 sub=${1:-}
 echo "card-images $sub" >> "$CALL_LOG"
 printf '%s\n' "$*" >> "$CI_ARGS"
+# The lock tests hold the first heavy child: it says it is blocked, then waits to be released.
+if [[ -n ${READY_FIFO:-} && $sub == audit && ! -e ${READY_FIFO}.released ]]; then
+  touch "${READY_FIFO}.released"
+  printf 'blocked\n' > "$READY_FIFO"
+  timeout "${HOLD_SECONDS:-30}" cat "$HOLD_FIFO" > /dev/null
+fi
 out=''
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -82,6 +88,8 @@ EOF
   cat > "$dir/bin/systemd-run" <<'EOF'
 #!/bin/bash
 echo systemd-run >> "$CALL_LOG"
+# The lock tests read this: the pid the work runs under and the pid of the driver that started it.
+[[ -z ${SCOPE_LOG:-} ]] || printf '%s %s\n' $$ "$PPID" >> "$SCOPE_LOG"
 while [[ $# -gt 0 ]]; do
   case $1 in
     --user|--scope|-q) shift ;;
@@ -141,6 +149,7 @@ EOF
 run_daily() {
   local dir=$1
   shift
+  # DAILY_OUT names where the run's output goes; the lock tests give a second run one of its own.
   ( cd "$dir" && env \
     HOME="$dir/home" \
     PATH="$dir/bin:$PATH" \
@@ -156,7 +165,7 @@ run_daily() {
     PY_ARGS="$dir/py-args.log" \
     CI_ARGS="$dir/ci-args.log" \
     "$@" \
-    bash "$dir/scripts/daily-card-refresh.sh" ) > "$dir/daily.out" 2>&1
+    bash "$dir/scripts/daily-card-refresh.sh" ) > "${DAILY_OUT:-$dir/daily.out}" 2>&1
 }
 
 call_line() {
@@ -390,5 +399,51 @@ done
 skips=$(grep -c 'catalog cleanup skipped' "$dir/daily.out" || true)
 [[ $skips == 1 ]] || fail "case m: the skip is named $skips times, wanted once"
 note_ok "case m: a dangling current deletes nothing and says so"
+
+# n. the children close the lock descriptor: a heavy child holds no lock of its own, and a driver killed hard
+# leaves the lock free for the run after it.
+dir=$(new_sandbox case-n-orphan-lock)
+mkfifo "$dir/ready" "$dir/hold"
+run_daily "$dir" READY_FIFO="$dir/ready" HOLD_FIFO="$dir/hold" SCOPE_LOG="$dir/scopes.log" &
+job=$!
+first=$(timeout 60 cat "$dir/ready") || fail "case n: the heavy child never blocked"
+[[ $first == blocked ]] || fail "case n: the heavy child signalled $first"
+read -r heavy_pid driver_pid < "$dir/scopes.log" || fail "case n: the heavy child recorded no pids"
+kill -0 "$driver_pid" || fail "case n: the driver was gone while the child was blocked"
+ls -l "/proc/$driver_pid/fd" | grep -qF "$dir/state/lock" || fail "case n: the driver holds no lock at all"
+if ls -l "/proc/$heavy_pid/fd" | grep -qF "$dir/state/lock"; then
+  fail "case n: the heavy child holds the lock descriptor"
+fi
+# The 'Killed' line bash prints after this is the test's own SIGKILL of the driver.
+kill -9 "$driver_pid"
+wait "$job" 2>/dev/null || true
+if ( exec 9>"$dir/state/lock"; flock -n 9 ); then
+  :
+else
+  fail "case n: an orphan still holds the lock after the driver was killed"
+fi
+printf 'go\n' > "$dir/hold"
+note_ok "case n: a heavy child holds no lock, and a killed driver leaves it free"
+
+# o. a second run while the first is alive: it ends with 'card refresh already running' and changes nothing.
+dir=$(new_sandbox case-o-second-run)
+mkfifo "$dir/ready" "$dir/hold"
+run_daily "$dir" READY_FIFO="$dir/ready" HOLD_FIFO="$dir/hold" SCOPE_LOG="$dir/scopes.log" &
+job=$!
+first=$(timeout 60 cat "$dir/ready") || fail "case o: the first run never blocked"
+[[ $first == blocked ]] || fail "case o: the first run signalled $first"
+DAILY_OUT="$dir/second.out"
+status=0
+run_daily "$dir" || status=$?
+DAILY_OUT=
+[[ $status == 1 ]] || fail "case o: the second run exited $status, wanted 1"
+grep -q 'card refresh already running' "$dir/second.out" || fail "case o: the second run said why"
+[[ $(find "$dir/state/runs" -mindepth 1 -maxdepth 1 | wc -l) == 1 ]] || fail "case o: the second run made a run folder"
+if grep -q '^systemctl --user restart' "$dir/calls.log"; then fail "case o: the second run restarted the service"; fi
+[[ -z $(ls -A "$dir/catalogs-root") ]] || fail "case o: the second run touched the catalogs root"
+[[ ! -e $dir/state/indexes.txt ]] || fail "case o: the second run recorded an index"
+printf 'go\n' > "$dir/hold"
+wait "$job" || true
+note_ok "case o: a second run while the first is alive changes nothing"
 
 echo "all cases passed"

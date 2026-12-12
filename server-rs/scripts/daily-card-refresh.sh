@@ -15,7 +15,8 @@ exec 9> "$state/lock"
 flock -n 9 || { echo 'card refresh already running' >&2; exit 1; }
 run=$state/runs/$stamp
 mkdir -p "$run"
-exec > >(tee -a "$run/run.log") 2>&1
+# Every child closes the lock descriptor (9>&-): an orphan that kept it would hold the lock and block the run after.
+exec > >(tee -a "$run/run.log" 9>&-) 2>&1
 unique_path() {
   local candidate=$1 suffix=2
   while [[ -e $candidate || -L $candidate ]]; do candidate=$1-$suffix; ((suffix+=1)); done
@@ -39,7 +40,7 @@ index_root=${INDEX_ROOT:-/home/nez/Projects/Startup/Pokoin/PokoinTest/index}
 base=${BASE_INDEX:-}
 if [[ -z $base ]]; then
   if [[ $dry == 1 ]]; then
-    live_name=$(curl -fsS --max-time 10 http://127.0.0.1:8098/health | jq -er .index)
+    live_name=$(curl -fsS --max-time 10 http://127.0.0.1:8098/health 9>&- | jq -er .index)
     [[ $live_name != */* ]] || { echo 'invalid health index basename' >&2; exit 1; }
     base=$index_root/$live_name
   else
@@ -54,7 +55,7 @@ if [[ $dry == 1 ]]; then
 else
   new=$(unique_path "$index_root/cdn_milo_$date_id")
 fi
-SKIP_AUDIT=1 AUDIT=$state/audit.jsonl "$script_dir/refresh-index.sh" "$base" "$new" "$run/index"
+SKIP_AUDIT=1 AUDIT=$state/audit.jsonl "$script_dir/refresh-index.sh" "$base" "$new" "$run/index" 9>&-
 # Record the new index as soon as it exists, so a run that ends before the swap does not leak it:
 # later runs' retention removes it under the same guards as the ones that reach the swap.
 if [[ -d $new && $dry == 0 ]]; then
@@ -111,8 +112,8 @@ rollback() {
     echo 'swap failed; restoring previous drop-ins' >&2
     rm -f "$dropins/60-index.conf" "$dropins/.60-index.conf.tmp" "$dropins"/60-index-*.conf
     cp -a "$run/dropins/." "$dropins/"
-    systemctl --user daemon-reload
-    systemctl --user restart nezopt-cardscan-rs
+    systemctl --user daemon-reload 9>&-
+    systemctl --user restart nezopt-cardscan-rs 9>&-
     exit 1
   fi
   return "$status"
@@ -128,21 +129,21 @@ if [[ $do_swap == true ]]; then
   printf '# Previous CDN_MILO=%s\n[Service]\nEnvironment=CDN_MILO=%s\n' "$base" "$new" > "$dropins/.60-index.conf.tmp"
   mv "$dropins/.60-index.conf.tmp" "$dropins/60-index.conf"
   rm -f "$dropins"/60-index-*.conf
-  systemctl --user daemon-reload
-  systemctl --user restart nezopt-cardscan-rs
+  systemctl --user daemon-reload 9>&-
+  systemctl --user restart nezopt-cardscan-rs 9>&-
   expected=$(wc -l < "$new/metadata.jsonl")
   healthy=0
   for ((attempt=0; attempt<90; attempt++)); do
-    if curl -fsS --max-time 5 http://127.0.0.1:8098/health > "$run/health.json" && \
+    if curl -fsS --max-time 5 http://127.0.0.1:8098/health > "$run/health.json" 9>&- && \
        jq -e --arg index "$(basename "$new")" --argjson n "$expected" '.index==$index and .n==$n' "$run/health.json" >/dev/null; then
       healthy=1; break
     fi
-    sleep 2
+    sleep 2 9>&-
   done
   [[ $healthy == 1 ]]
   # web.rs exposes /identify directly; /api/scan is the public proxy prefix.
   curl -fsS --max-time 120 -F "file=@$objects/370861_numel.jpg" \
-    'http://127.0.0.1:8098/identify?top_k=1' > "$run/identify.json"
+    'http://127.0.0.1:8098/identify?top_k=1' > "$run/identify.json" 9>&-
   jq -e '(.hits[0].ct_id|tostring)=="370861"' "$run/identify.json" >/dev/null
   rollback_needed=0
   swapped=true
