@@ -446,4 +446,34 @@ printf 'go\n' > "$dir/hold"
 wait "$job" || true
 note_ok "case o: a second run while the first is alive changes nothing"
 
+# p. run folders are kept for a month: an old one goes, a five-day-old one, one of another name and a link stay.
+dir=$(new_sandbox case-p-run-retention)
+runs=$dir/state/runs
+recent=$(date -u -d '5 days ago' +%Y-%m-%dT%H%M%SZ)
+mkdir -p "$runs/2000-01-01T000000Z" "$runs/another-name" "$runs/2000-01-01T00:00:00Z" "$runs/$recent" "$runs/target"
+ln -s "$runs/target" "$runs/2001-01-01T000000Z"
+touch -d '40 days ago' "$runs/2000-01-01T000000Z" "$runs/another-name" "$runs/2000-01-01T00:00:00Z" "$runs/target"
+status=0
+run_daily "$dir" || status=$?
+[[ $status == 0 ]] || fail "case p: exit status $status, wanted 0"
+[[ ! -e $runs/2000-01-01T000000Z ]] || fail "case p: a run folder older than the retention was kept"
+[[ -d $runs/$recent ]] || fail "case p: a five-day-old run folder was removed"
+[[ -d $runs/another-name ]] || fail "case p: a run folder of another name was removed"
+[[ -d $runs/2000-01-01T00:00:00Z ]] || fail "case p: a folder outside the stamp format was removed"
+[[ -L $runs/2001-01-01T000000Z && -d $runs/target ]] || fail "case p: a run folder was reached through a link"
+[[ -d $(dirname "$(summary_path "$dir")") ]] || fail "case p: the current run folder was removed"
+note_ok "case p: only a run folder older than the retention and in the stamp format goes"
+
+# q. the retention is one variable: a shorter one takes the five-day-old folder with it.
+dir=$(new_sandbox case-q-run-keep-days)
+runs=$dir/state/runs
+recent=$(date -u -d '5 days ago' +%Y-%m-%dT%H%M%SZ)
+mkdir -p "$runs/$recent"
+touch -d '5 days ago' "$runs/$recent"
+status=0
+run_daily "$dir" RUN_KEEP_DAYS=2 || status=$?
+[[ $status == 0 ]] || fail "case q: exit status $status, wanted 0"
+[[ ! -e $runs/$recent ]] || fail "case q: RUN_KEEP_DAYS=2 kept a five-day-old run folder"
+note_ok "case q: RUN_KEEP_DAYS sets how long a run folder is kept"
+
 echo "all cases passed"

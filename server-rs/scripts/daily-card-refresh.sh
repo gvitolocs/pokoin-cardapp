@@ -6,6 +6,7 @@ source "$(dirname "$0")/card-refresh-common.sh"
 refresh_paths
 state=${CARD_STATE:-/home/nez/data/card-images}
 dry=${DRY_RUN:-0}
+run_keep_days=${RUN_KEEP_DAYS:-30}
 date_id=$(date -u +%Y%m%d)
 stamp=$(date -u +%Y-%m-%dT%H%M%SZ)
 run_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -205,4 +206,11 @@ jq -n --slurpfile before "$run/audit.before.jsonl.report.json" --slurpfile audit
   --argjson embed_status "$embed_status" --argjson embed_verdicts "$embed_verdicts" \
   '{audit:{examined:$before[0].examined,carried_over:$before[0].carried_over,placeholders:([$audit[0].games[].placeholders]|add),recheck_examined:$audit[0].examined,recheck_carried_over:$audit[0].carried_over}, recovered:($recovery[0].games|map_values(.recovered)), missing:($recovery[0].games|map_values(.missing)), index:{rows:$rows,no_image:$no_image}, swapped:$swapped, catalog:{staged:$staged,published:$published,heldBackBy:$held_back}, embed:{status:$embed_status, verdicts:$embed_verdicts}}' > "$run/summary.json"
 printf 'card-refresh summary: %s\n' "$(jq -c . "$run/summary.json")"
+# Run folders pile up while publishing waits for the owner: keep $run_keep_days days of them, never this one
+# and never a folder that is a link.
+if [[ $dry == 0 ]]; then
+  find "$state/runs" -mindepth 1 -maxdepth 1 -type d ! -name "$stamp" \
+    -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z' \
+    -mtime +"$run_keep_days" -exec rm -rf -- {} +
+fi
 if [[ $embed_status == 4 ]]; then exit 4; fi
