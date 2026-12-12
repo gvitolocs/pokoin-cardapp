@@ -1,0 +1,305 @@
+#!/bin/bash
+# Tests for daily-card-refresh.sh without network or real services: stub executables stand in for
+# card-images, refresh-index.sh, the embed python and systemctl, systemd-run, curl, sensors, docker
+# and sleep; every stub appends its name to a call log. Each case gets a fresh sandbox and cleans up
+# after itself, also on failure.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+tmp=${TMPDIR:-$HOME/scratch/tmp}
+mkdir -p "$tmp"
+work=$(mktemp -d "$tmp/test-daily-card-refresh.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+note_ok() { echo "ok - $*"; }
+
+new_sandbox() {
+  local name=$1 dir
+  dir=$work/$name
+  mkdir -p "$dir/scripts" "$dir/tools" "$dir/bin" "$dir/home" "$dir/state" \
+    "$dir/index-root" "$dir/base" "$dir/catalogs" "$dir/catalogs-root" "$dir/objects" "$dir/daily"
+  cp "$here/daily-card-refresh.sh" "$here/card-refresh-common.sh" "$here/app_embed.py" "$dir/scripts/"
+  printf '{"id":"1","image":"stub.jpg"}\n' > "$dir/base/metadata.jsonl"
+  echo '{"catalogs":[{"id":"pokemon_western"}]}' > "$dir/catalogs/index.json"
+  cat > "$dir/scripts/refresh-index.sh" <<'EOF'
+#!/bin/bash
+echo refresh-index >> "$CALL_LOG"
+new=$2
+work=$3
+mkdir -p "$new" "$work/index/plan"
+: > "$work/index/plan/cardmeta.jsonl"
+printf '{"id":"1","image":"stub-a.jpg"}\n{"id":"2","image":"none"}\n' > "$new/metadata.jsonl"
+EOF
+  cat > "$dir/scripts/card-images" <<'EOF'
+#!/bin/bash
+sub=${1:-}
+echo "card-images $sub" >> "$CALL_LOG"
+printf '%s\n' "$*" >> "$CI_ARGS"
+out=''
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --out) out=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case $sub in
+  audit)
+    : > "$out"
+    echo '{"examined":1,"carried_over":0,"games":[{"placeholders":[]}]}' > "$out.report.json"
+    ;;
+  recover)
+    mkdir -p "$out"
+    echo '{"games":{}}' > "$out/report.json"
+    ;;
+  catalog-mark)
+    mkdir -p "$out"
+    jq '.catalogs += [{"id":"stub-revision"}]' "$CATALOGS/index.json" > "$out/index.json"
+    exit "${MARK_EXIT:-0}"
+    ;;
+  *)
+    echo "card-images stub: unhandled subcommand $sub" >&2
+    exit 1
+    ;;
+esac
+EOF
+  cat > "$dir/tools/python" <<'EOF'
+#!/bin/bash
+echo app_embed >> "$CALL_LOG"
+printf '%s\n' "$*" >> "$PY_ARGS"
+report='' out=''
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --report) report=$2; shift 2 ;;
+    --out) out=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[[ -z $out ]] || : > "$out"
+verdicts=${EMBED_VERDICTS:-'{"pokemon_western":"pass","pokemon_japanese":"pass","pokemon_chinese":"pass"}'}
+[[ -z $report ]] || jq -cn --argjson v "$verdicts" '{catalogs: ($v | map_values({verdict:.}))}' > "$report"
+exit "${EMBED_EXIT:-0}"
+EOF
+  cat > "$dir/bin/systemd-run" <<'EOF'
+#!/bin/bash
+echo systemd-run >> "$CALL_LOG"
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --user|--scope|-q) shift ;;
+    -p) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+[[ $# -gt 0 ]] || { echo 'systemd-run stub: no command' >&2; exit 1; }
+exec "$@"
+EOF
+  cat > "$dir/bin/systemctl" <<'EOF'
+#!/bin/bash
+echo "systemctl $*" >> "$CALL_LOG"
+EOF
+  cat > "$dir/bin/curl" <<'EOF'
+#!/bin/bash
+echo curl >> "$CALL_LOG"
+url=${!#}
+case $url in
+  */health*)
+    if [[ ${HEALTH_MODE:-ok} == mismatch ]]; then
+      echo '{"index":"never-matches","n":0}'
+    else
+      conf=$HOME/.config/systemd/user/nezopt-cardscan-rs.service.d/60-index.conf
+      index=$(sed -n 's/^Environment=CDN_MILO=//p' "$conf")
+      n=$(( $(wc -l < "$index/metadata.jsonl") ))
+      jq -cn --arg index "$(basename "$index")" --argjson n "$n" '{index:$index,n:$n}'
+    fi
+    ;;
+  */identify*)
+    echo '{"hits":[{"ct_id":370861}]}'
+    ;;
+  *)
+    echo '{}'
+    ;;
+esac
+EOF
+  cat > "$dir/bin/sensors" <<'EOF'
+#!/bin/bash
+echo sensors >> "$CALL_LOG"
+EOF
+  cat > "$dir/bin/docker" <<'EOF'
+#!/bin/bash
+echo docker >> "$CALL_LOG"
+EOF
+  cat > "$dir/bin/sleep" <<'EOF'
+#!/bin/bash
+echo sleep >> "$CALL_LOG"
+EOF
+  chmod +x "$dir/scripts/refresh-index.sh" "$dir/scripts/card-images" "$dir/tools/python" \
+    "$dir/bin/systemd-run" "$dir/bin/systemctl" "$dir/bin/curl" "$dir/bin/sensors" "$dir/bin/docker" \
+    "$dir/bin/sleep"
+  printf '%s\n' "$dir"
+}
+
+run_daily() {
+  local dir=$1
+  shift
+  ( cd "$dir" && env \
+    HOME="$dir/home" \
+    PATH="$dir/bin:$PATH" \
+    CARD_STATE="$dir/state" \
+    INDEX_ROOT="$dir/index-root" \
+    BASE_INDEX="$dir/base" \
+    CATALOGS_ROOT="$dir/catalogs-root" \
+    CATALOGS="$dir/catalogs" \
+    OBJECTS="$dir/objects" \
+    DAILY="$dir/daily" \
+    EMBED_PYTHON="$dir/tools/python" \
+    CALL_LOG="$dir/calls.log" \
+    PY_ARGS="$dir/py-args.log" \
+    CI_ARGS="$dir/ci-args.log" \
+    "$@" \
+    bash "$dir/scripts/daily-card-refresh.sh" ) > "$dir/daily.out" 2>&1
+}
+
+call_line() {
+  local pattern=$1 log=$2
+  { grep -n "$pattern" "$log" || true; } | head -n1 | cut -d: -f1
+}
+
+summary_path() {
+  local dir=$1 found
+  mapfile -t found < <(find "$dir/state/runs" -name summary.json | sort)
+  [[ ${#found[@]} == 1 ]] || fail "expected one summary.json, found ${#found[@]}"
+  printf '%s\n' "${found[0]}"
+}
+
+# a. all succeed: the log shows app_embed, then catalog-mark, then the service restart; exit 0;
+# summary has embed.status 0.
+dir=$(new_sandbox case-a)
+status=0
+run_daily "$dir" || status=$?
+[[ $status == 0 ]] || fail "case a: exit status $status, wanted 0"
+a_line=$(call_line '^app_embed$' "$dir/calls.log")
+m_line=$(call_line '^card-images catalog-mark$' "$dir/calls.log")
+r_line=$(call_line '^systemctl --user restart' "$dir/calls.log")
+[[ -n $a_line && -n $m_line && -n $r_line ]] || fail "case a: app_embed, catalog-mark or restart missing from the call log"
+(( a_line < m_line && m_line < r_line )) || fail "case a: wrong order: app_embed@$a_line catalog-mark@$m_line restart@$r_line"
+[[ -f $dir/home/.config/systemd/user/nezopt-cardscan-rs.service.d/60-index.conf ]] || fail "case a: no drop-in written"
+summary=$(summary_path "$dir")
+[[ $(jq -r .embed.status "$summary") == 0 ]] || fail "case a: embed.status is not 0"
+mapfile -t tracked < "$dir/state/indexes.txt"
+[[ ${#tracked[@]} == 1 && ${tracked[0]} == "$dir/index-root"/cdn_milo_* ]] || fail "case a: new index not recorded once"
+note_ok "case a: embed then mark then swap, exit 0, embed.status 0"
+
+# b. app_embed exits 1: no restart, no drop-in written, exit status 1, the new index is in indexes.txt.
+dir=$(new_sandbox case-b)
+status=0
+run_daily "$dir" EMBED_EXIT=1 || status=$?
+[[ $status == 1 ]] || fail "case b: exit status $status, wanted 1"
+if grep -q '^systemctl --user restart' "$dir/calls.log"; then fail "case b: service restarted"; fi
+if [[ -e $dir/home/.config/systemd/user/nezopt-cardscan-rs.service.d/60-index.conf ]]; then fail "case b: drop-in written"; fi
+mapfile -t tracked < "$dir/state/indexes.txt"
+[[ ${#tracked[@]} == 1 && -d ${tracked[0]} ]] || fail "case b: new index not recorded in indexes.txt"
+note_ok "case b: app_embed exit 1 stops before the swap, index recorded"
+
+# c. app_embed exits 4: restart happens, nothing published even with AUTOPUBLISH on, exit status 4,
+# verdicts in the summary.
+dir=$(new_sandbox case-c)
+status=0
+run_daily "$dir" EMBED_EXIT=4 \
+  'EMBED_VERDICTS={"pokemon_western":"fail","pokemon_japanese":"pass","pokemon_chinese":"pass"}' \
+  CARDRAILS_CATALOG_AUTOPUBLISH=1 || status=$?
+[[ $status == 4 ]] || fail "case c: exit status $status, wanted 4"
+grep -q '^card-images catalog-mark$' "$dir/calls.log" || fail "case c: catalog-mark did not run"
+grep -q '^systemctl --user restart' "$dir/calls.log" || fail "case c: the swap did not happen"
+if [[ -e $dir/catalogs-root/current ]]; then fail "case c: published despite exit 4"; fi
+summary=$(summary_path "$dir")
+[[ $(jq -r .embed.status "$summary") == 4 ]] || fail "case c: embed.status is not 4"
+[[ $(jq -r .embed.verdicts.pokemon_western "$summary") == fail ]] || fail "case c: verdict missing from the summary"
+[[ $(jq -r .catalog.published "$summary") == false ]] || fail "case c: published flag is true"
+note_ok "case c: exit 4 swaps but never publishes, verdicts in the summary"
+
+# d. catalog-mark fails: no restart.
+dir=$(new_sandbox case-d)
+status=0
+run_daily "$dir" MARK_EXIT=3 || status=$?
+[[ $status != 0 ]] || fail "case d: expected a failure"
+if grep -q '^systemctl --user restart' "$dir/calls.log"; then fail "case d: service restarted"; fi
+if [[ -e $dir/home/.config/systemd/user/nezopt-cardscan-rs.service.d/60-index.conf ]]; then fail "case d: drop-in written"; fi
+note_ok "case d: catalog-mark failure stops before the swap"
+
+# e. the health check never matches: previous drop-ins restored, exit status non-zero, nothing
+# published; the retry sleep is short through the stubbed sleep.
+dir=$(new_sandbox case-e)
+dropins=$dir/home/.config/systemd/user/nezopt-cardscan-rs.service.d
+mkdir -p "$dropins"
+printf '# Previous CDN_MILO=%s/old\n[Service]\nEnvironment=CDN_MILO=%s/old\n' "$dir/index-root" "$dir/index-root" \
+  > "$dropins/60-index.conf"
+echo 'previous extra' > "$dropins/60-index-prev.conf"
+status=0
+run_daily "$dir" HEALTH_MODE=mismatch CARDRAILS_CATALOG_AUTOPUBLISH=1 || status=$?
+[[ $status != 0 ]] || fail "case e: expected a failure"
+wanted="# Previous CDN_MILO=$dir/index-root/old
+[Service]
+Environment=CDN_MILO=$dir/index-root/old"
+[[ $(cat "$dropins/60-index.conf") == "$wanted" ]] || fail "case e: previous drop-ins not restored"
+[[ -e $dropins/60-index-prev.conf ]] || fail "case e: extra previous drop-in not restored"
+grep -q '^sleep$' "$dir/calls.log" || fail "case e: the retry sleep was not stubbed"
+if [[ -e $dir/catalogs-root/current ]]; then fail "case e: published"; fi
+note_ok "case e: failed health restores previous drop-ins, nothing published"
+
+# f. CARD_REFRESH_CATALOGS unset, a list, and all: the arguments both tools receive.
+dir=$(new_sandbox case-f-unset)
+status=0
+run_daily "$dir" || status=$?
+[[ $status == 0 ]] || fail "case f unset: exit status $status, wanted 0"
+if grep -q -- '--targets' "$dir/py-args.log"; then fail "case f unset: app_embed got --targets"; fi
+grep '^catalog-mark' "$dir/ci-args.log" \
+  | grep -q -- '--only pokemon_western,pokemon_japanese,pokemon_chinese' \
+  || fail "case f unset: catalog-mark --only is not today's three"
+note_ok "case f unset: no --targets, today's three --only"
+
+dir=$(new_sandbox case-f-list)
+status=0
+run_daily "$dir" CARD_REFRESH_CATALOGS=alpha,beta || status=$?
+[[ $status == 0 ]] || fail "case f list: exit status $status, wanted 0"
+grep -q -- '--targets alpha,beta' "$dir/py-args.log" || fail "case f list: app_embed --targets is not the list"
+grep '^catalog-mark' "$dir/ci-args.log" | grep -q -- '--only alpha,beta' \
+  || fail "case f list: catalog-mark --only is not the list"
+note_ok "case f list: the list goes to both tools"
+
+dir=$(new_sandbox case-f-all)
+status=0
+run_daily "$dir" CARD_REFRESH_CATALOGS=all || status=$?
+[[ $status == 0 ]] || fail "case f all: exit status $status, wanted 0"
+grep -q -- '--targets all' "$dir/py-args.log" || fail "case f all: app_embed did not get --targets all"
+if grep '^catalog-mark' "$dir/ci-args.log" | grep -q -- '--only'; then
+  fail "case f all: catalog-mark got --only"
+fi
+note_ok "case f all: --targets all, no --only"
+
+# g. publish on, all good: current points to the new revision.
+dir=$(new_sandbox case-g)
+status=0
+run_daily "$dir" CARDRAILS_CATALOG_AUTOPUBLISH=1 || status=$?
+[[ $status == 0 ]] || fail "case g: exit status $status, wanted 0"
+summary=$(summary_path "$dir")
+staged=$(jq -r .catalog.staged "$summary")
+[[ $staged == "$dir"/catalogs-root/*-auto-cards ]] || fail "case g: staged revision outside the catalogs root: $staged"
+[[ -L $dir/catalogs-root/current ]] || fail "case g: current is not a symlink"
+[[ $(readlink -f "$dir/catalogs-root/current") == "$staged" ]] || fail "case g: current does not point at the staged revision"
+[[ $(jq -r .catalog.published "$summary") == true ]] || fail "case g: published flag is false"
+note_ok "case g: publish on, current points at the new revision"
+
+# h. DRY_RUN=1 still changes no objects, no drop-ins, no worker and no live catalog.
+dir=$(new_sandbox case-h-dry)
+status=0
+run_daily "$dir" DRY_RUN=1 || status=$?
+[[ $status == 0 ]] || fail "case h: exit status $status, wanted 0"
+if grep -q '^systemctl' "$dir/calls.log"; then fail "case h: systemctl called in a dry run"; fi
+if [[ -e $dir/state/indexes.txt ]]; then fail "case h: indexes.txt written in a dry run"; fi
+if [[ -e $dir/catalogs-root/current ]]; then fail "case h: published in a dry run"; fi
+ls "$dir"/state/dry/*-auto-cards/index.json > /dev/null 2>&1 || fail "case h: dry catalog not staged"
+summary=$(summary_path "$dir")
+[[ $(jq -r .embed.status "$summary") == 0 ]] || fail "case h: embed.status is not 0"
+note_ok "case h: dry run changes no objects, drop-ins, worker or live catalog"
+
+echo "all cases passed"
