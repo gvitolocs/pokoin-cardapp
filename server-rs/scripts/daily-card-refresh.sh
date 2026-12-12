@@ -162,11 +162,17 @@ if [[ -d $new && $dry == 0 ]]; then
   mv "$state/indexes.next" "$state/indexes.txt"
 fi
 # Publish only when the owner asked, the run is not dry, every catalog embedded cleanly and the
-# swap (when there was one to do) succeeded.
+# swap (when there was one to do) succeeded. A catalog the check never proved holds the revision back:
+# `pinned` is the one verdict that means nothing to do, a pack manifest already holds its vectors.
+held_back=$(jq -c '[.catalogs | to_entries[]
+  | select(.value.verdict != "pass" and .value.verdict != "pinned") | .key]' "$run/app-embed-report.json")
+mapfile -t held_names < <(jq -r '.[]' <<< "$held_back")
+if ((${#held_names[@]})); then echo "catalog publish held back by: ${held_names[*]}"; fi
 published=false
 swap_ok=$swapped
 [[ $do_swap == true ]] || swap_ok=true
-if [[ -n $staged && $dry == 0 && ${CARDRAILS_CATALOG_AUTOPUBLISH:-0} == 1 && $embed_status == 0 && $swap_ok == true ]]; then
+if [[ -n $staged && $dry == 0 && ${CARDRAILS_CATALOG_AUTOPUBLISH:-0} == 1 && $embed_status == 0 && $swap_ok == true
+      && ${#held_names[@]} == 0 ]]; then
   current=$catalogs_root/current
   ln -s "$catalog_out" "$current.next-$stamp"
   mv -Tf "$current.next-$stamp" "$current"
@@ -188,8 +194,8 @@ no_image=$(jq -s '[.[]|select(.image=="none")]|length' "$active/metadata.jsonl")
 embed_verdicts=$(jq -c '.catalogs | map_values(.verdict)' "$run/app-embed-report.json")
 jq -n --slurpfile before "$run/audit.before.jsonl.report.json" --slurpfile audit "$run/audit.jsonl.report.json" --slurpfile recovery "$run/recover/report.json" \
   --argjson rows "$rows" --argjson no_image "$no_image" --argjson swapped "$swapped" \
-  --arg staged "$staged" --argjson published "$published" \
+  --arg staged "$staged" --argjson published "$published" --argjson held_back "$held_back" \
   --argjson embed_status "$embed_status" --argjson embed_verdicts "$embed_verdicts" \
-  '{audit:{examined:$before[0].examined,carried_over:$before[0].carried_over,placeholders:([$audit[0].games[].placeholders]|add),recheck_examined:$audit[0].examined,recheck_carried_over:$audit[0].carried_over}, recovered:($recovery[0].games|map_values(.recovered)), missing:($recovery[0].games|map_values(.missing)), index:{rows:$rows,no_image:$no_image}, swapped:$swapped, catalog:{staged:$staged,published:$published}, embed:{status:$embed_status, verdicts:$embed_verdicts}}' > "$run/summary.json"
+  '{audit:{examined:$before[0].examined,carried_over:$before[0].carried_over,placeholders:([$audit[0].games[].placeholders]|add),recheck_examined:$audit[0].examined,recheck_carried_over:$audit[0].carried_over}, recovered:($recovery[0].games|map_values(.recovered)), missing:($recovery[0].games|map_values(.missing)), index:{rows:$rows,no_image:$no_image}, swapped:$swapped, catalog:{staged:$staged,published:$published,heldBackBy:$held_back}, embed:{status:$embed_status, verdicts:$embed_verdicts}}' > "$run/summary.json"
 printf 'card-refresh summary: %s\n' "$(jq -c . "$run/summary.json")"
 if [[ $embed_status == 4 ]]; then exit 4; fi

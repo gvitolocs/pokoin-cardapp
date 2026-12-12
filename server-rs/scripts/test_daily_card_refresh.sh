@@ -302,4 +302,34 @@ summary=$(summary_path "$dir")
 [[ $(jq -r .embed.status "$summary") == 0 ]] || fail "case h: embed.status is not 0"
 note_ok "case h: dry run changes no objects, drop-ins, worker or live catalog"
 
+# i. publish on, but a catalog was never checked: nothing published, the catalog is named, and the swap
+# still happened. `insufficient` stays a legal verdict for a small new catalog and the exit stays 0.
+dir=$(new_sandbox case-i-held-back)
+status=0
+run_daily "$dir" CARDRAILS_CATALOG_AUTOPUBLISH=1 \
+  'EMBED_VERDICTS={"pokemon_western":"pass","pokemon_japanese":"insufficient","pokemon_chinese":"pass"}' || status=$?
+[[ $status == 0 ]] || fail "case i: exit status $status, wanted 0"
+grep -q '^systemctl --user restart' "$dir/calls.log" || fail "case i: the swap did not happen"
+if [[ -e $dir/catalogs-root/current ]]; then fail "case i: published despite an unchecked catalog"; fi
+summary=$(summary_path "$dir")
+[[ $(jq -r .catalog.published "$summary") == false ]] || fail "case i: the published flag is true"
+[[ $(jq -c .catalog.heldBackBy "$summary") == '["pokemon_japanese"]' ]] || fail "case i: heldBackBy is wrong"
+grep -q 'catalog publish held back by: pokemon_japanese' "$dir/daily.out" \
+  || fail "case i: the held-back catalog is not named"
+note_ok "case i: an unchecked catalog holds the publish back, the swap still happens, exit 0"
+
+# j. a pinned catalog is nothing to do, so it does not hold a revision back: it is published and
+# heldBackBy is empty.
+dir=$(new_sandbox case-j-pinned)
+status=0
+run_daily "$dir" CARDRAILS_CATALOG_AUTOPUBLISH=1 \
+  'EMBED_VERDICTS={"pokemon_western":"pinned","pokemon_japanese":"pass","pokemon_chinese":"pass"}' || status=$?
+[[ $status == 0 ]] || fail "case j: exit status $status, wanted 0"
+summary=$(summary_path "$dir")
+[[ $(jq -r .catalog.published "$summary") == true ]] || fail "case j: a pinned catalog held the publish back"
+[[ $(jq -c .catalog.heldBackBy "$summary") == '[]' ]] || fail "case j: heldBackBy is not empty"
+[[ $(readlink -f "$dir/catalogs-root/current") == "$(jq -r .catalog.staged "$summary")" ]] \
+  || fail "case j: current does not point at the staged revision"
+note_ok "case j: pinned does not hold the publish back, heldBackBy empty"
+
 echo "all cases passed"
