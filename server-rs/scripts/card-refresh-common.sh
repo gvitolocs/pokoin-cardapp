@@ -20,9 +20,10 @@ heavy() {
     temp=$({ sensors 2>/dev/null || true; } | sed -nE 's/^Tctl: *\+([0-9]+).*/\1/p')
     [[ ${temp:-0} -lt 90 ]] && break
     echo "thermal: Tctl=$temp; waiting" >&2
-    sleep 30
+    sleep 30 9>&-
   done
-  systemd-run --user --scope -q -p CPUQuota=400% "$@"
+  # Closed for the work: an orphaned worker would otherwise keep the caller's lock.
+  systemd-run --user --scope -q -p CPUQuota=400% "$@" 9>&-
 }
 expansions() {
   if [[ -n ${EXPANSIONS:-} ]]; then
@@ -30,7 +31,7 @@ expansions() {
   else
     docker exec -i pokoin-marketplace-postgres-15t psql -U pokoin_marketplace -d pokoin_marketplace -At -F $'\t' -c \
       "select expansion_id, game_id, lower(official_id), lower(coalesce(code,'')), name, nationality
-       from pokoin_pokemon_expansions where expansion_id is not null order by 1" > "$1"
+       from pokoin_pokemon_expansions where expansion_id is not null order by 1" > "$1" 9>&-
   fi
 }
 recover_images() {
