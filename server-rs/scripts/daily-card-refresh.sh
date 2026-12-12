@@ -1,7 +1,7 @@
 #!/bin/bash
 # Entry point for pokoin-all-cardtrader-daily. DRY_RUN never changes objects or the worker.
 set -euo pipefail
-# shellcheck source=scripts/card-refresh-common.sh
+# shellcheck source=card-refresh-common.sh
 source "$(dirname "$0")/card-refresh-common.sh"
 refresh_paths
 state=${CARD_STATE:-/home/nez/data/card-images}
@@ -9,6 +9,7 @@ dry=${DRY_RUN:-0}
 date_id=$(date -u +%Y%m%d)
 stamp=$(date -u +%Y-%m-%dT%H%M%SZ)
 run_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+catalogs_root=${CATALOGS_ROOT:-/home/nez/data/cardrails-catalogs}
 mkdir -p "$state"
 exec 9> "$state/lock"
 flock -n 9 || { echo 'card refresh already running' >&2; exit 1; }
@@ -54,8 +55,55 @@ else
   new=$(unique_path "$index_root/cdn_milo_$date_id")
 fi
 SKIP_AUDIT=1 AUDIT=$state/audit.jsonl "$script_dir/refresh-index.sh" "$base" "$new" "$run/index"
+# Record the new index as soon as it exists, so a run that ends before the swap does not leak it:
+# later runs' retention removes it under the same guards as the ones that reach the swap.
+if [[ -d $new && $dry == 0 ]]; then
+  printf '%s\n' "$new" >> "$state/indexes.txt"
+fi
+# One variable chooses the catalogs for both tools: unset keeps today's three, a list goes to both,
+# all goes to app_embed alone.
+refresh_catalogs=${CARD_REFRESH_CATALOGS:-}
+default_only=pokemon_western,pokemon_japanese,pokemon_chinese
+embed_targets=()
+mark_only=()
+if [[ -z $refresh_catalogs ]]; then
+  mark_only=(--only "$default_only")
+elif [[ $refresh_catalogs == all ]]; then
+  embed_targets=(--targets all)
+else
+  embed_targets=(--targets "$refresh_catalogs")
+  mark_only=(--only "$refresh_catalogs")
+fi
+# Embed and mark before the swap: neither needs the swapped index, and a failure here must leave
+# the worker serving the old one. app_embed exits 0 when no catalog failed and 4 when one is fail,
+# refused or error with its jsonl and report complete; anything else means it did not finish.
+embed_status=0
+heavy "$python" "$script_dir/app_embed.py" --catalogs "$catalogs" --objects "$objects" \
+  --audit "$state/audit.jsonl" --cardmeta "$run/index/plan/cardmeta.jsonl" --out "$run/app-embeddings.jsonl" \
+  --report "$run/app-embed-report.json" "${embed_targets[@]}" || embed_status=$?
+if [[ $embed_status != 0 && $embed_status != 4 ]]; then
+  echo "app_embed did not finish: status $embed_status" >&2
+  exit "$embed_status"
+fi
+if [[ $dry == 1 ]]; then catalog_out=$(unique_path "$state/dry/$date_id-auto-cards");
+else catalog_out=$(unique_path "$catalogs_root/$date_id-auto-cards"); fi
+heavy "$bin/card-images" catalog-mark --catalogs "$catalogs" --audit "$state/audit.jsonl" --out "$catalog_out" \
+  "${mark_only[@]}" --embeddings "$run/app-embeddings.jsonl"
+# When this revision's vectors were computed, from this run's start. Written through a temp file: catalog-mark
+# may hard-link a file from the base revision, and writing in place would change the published revision too.
+printf '{"runStart":"%s"}\n' "$run_start" > "$catalog_out/.embedded-at.json.tmp"
+mv -f "$catalog_out/.embedded-at.json.tmp" "$catalog_out/embedded-at.json"
+staged=''
+# Ignore provenance-only changes; retain a revision only if rows/vectors/no-image state changed.
+if jq -e -s '.[0].catalogs != .[1].catalogs' "$catalogs/index.json" "$catalog_out/index.json" >/dev/null; then
+  staged=$catalog_out
+else
+  rm -rf -- "$catalog_out"
+fi
 swapped=false
 rollback_needed=0
+do_swap=false
+[[ -d $new && $dry == 0 && ${SWAP:-1} == 1 ]] && do_swap=true
 dropins=$HOME/.config/systemd/user/nezopt-cardscan-rs.service.d
 rollback() {
   local status=$?
@@ -71,7 +119,7 @@ rollback() {
 }
 trap rollback EXIT
 trap 'exit 1' INT TERM HUP
-if [[ -d $new && $dry == 0 && ${SWAP:-1} == 1 ]]; then
+if [[ $do_swap == true ]]; then
   mkdir -p "$run/dropins" "$dropins"
   shopt -s nullglob
   old_dropins=("$dropins/60-index.conf" "$dropins"/60-index-*.conf)
@@ -100,7 +148,6 @@ if [[ -d $new && $dry == 0 && ${SWAP:-1} == 1 ]]; then
   swapped=true
 fi
 if [[ -d $new && $dry == 0 ]]; then
-  printf '%s\n' "$new" >> "$state/indexes.txt"
   # Retention only removes tracked directories, never the current or previous worker index.
   mapfile -t tracked < "$state/indexes.txt"
   : > "$state/indexes.next"
@@ -114,34 +161,22 @@ if [[ -d $new && $dry == 0 ]]; then
   done
   mv "$state/indexes.next" "$state/indexes.txt"
 fi
-heavy "$python" "$script_dir/app_embed.py" --catalogs "$catalogs" --objects "$objects" \
-  --audit "$state/audit.jsonl" --cardmeta "$run/index/plan/cardmeta.jsonl" --out "$run/app-embeddings.jsonl"
-if [[ $dry == 1 ]]; then catalog_out=$(unique_path "$state/dry/$date_id-auto-cards");
-else catalog_out=$(unique_path "/home/nez/data/cardrails-catalogs/$date_id-auto-cards"); fi
-heavy "$bin/card-images" catalog-mark --catalogs "$catalogs" --audit "$state/audit.jsonl" --out "$catalog_out" \
-  --only pokemon_western,pokemon_japanese,pokemon_chinese --embeddings "$run/app-embeddings.jsonl"
-# When this revision's vectors were computed, from this run's start. Written through a temp file: catalog-mark
-# may hard-link a file from the base revision, and writing in place would change the published revision too.
-printf '{"runStart":"%s"}\n' "$run_start" > "$catalog_out/.embedded-at.json.tmp"
-mv -f "$catalog_out/.embedded-at.json.tmp" "$catalog_out/embedded-at.json"
-staged='' published=false
-# Ignore provenance-only changes; retain a revision only if rows/vectors/no-image state changed.
-if jq -e -s '.[0].catalogs != .[1].catalogs' "$catalogs/index.json" "$catalog_out/index.json" >/dev/null; then
-  staged=$catalog_out
-  if [[ $dry == 0 && ${CARDRAILS_CATALOG_AUTOPUBLISH:-0} == 1 ]]; then
-    current=/home/nez/data/cardrails-catalogs/current
-    ln -s "$catalog_out" "$current.next-$stamp"
-    mv -Tf "$current.next-$stamp" "$current"
-    published=true
-  fi
-  echo "catalog staged: $staged published=$published"
-else
-  rm -rf -- "$catalog_out"
+# Publish only when the owner asked, the run is not dry, every catalog embedded cleanly and the
+# swap (when there was one to do) succeeded.
+published=false
+swap_ok=$swapped
+[[ $do_swap == true ]] || swap_ok=true
+if [[ -n $staged && $dry == 0 && ${CARDRAILS_CATALOG_AUTOPUBLISH:-0} == 1 && $embed_status == 0 && $swap_ok == true ]]; then
+  current=$catalogs_root/current
+  ln -s "$catalog_out" "$current.next-$stamp"
+  mv -Tf "$current.next-$stamp" "$current"
+  published=true
 fi
+[[ -z $staged ]] || echo "catalog staged: $staged published=$published"
 # Unpublished nightly revisions pile up while publishing waits for the owner: keep the newest 3, never the live one.
 if [[ $dry == 0 ]]; then
-  live_catalogs=$(readlink -f /home/nez/data/cardrails-catalogs/current)
-  mapfile -t autos < <(find /home/nez/data/cardrails-catalogs -mindepth 1 -maxdepth 1 -type d -name '*-auto-cards*' | sort)
+  live_catalogs=$(readlink -f "$catalogs_root/current")
+  mapfile -t autos < <(find "$catalogs_root" -mindepth 1 -maxdepth 1 -type d -name '*-auto-cards*' | sort)
   for ((i=0; i<${#autos[@]}-3; i++)); do
     [[ ${autos[i]} == "$live_catalogs" ]] || rm -rf -- "${autos[i]}"
   done
@@ -150,8 +185,11 @@ active=$base
 [[ ! -d $new ]] || active=$new
 rows=$(wc -l < "$active/metadata.jsonl")
 no_image=$(jq -s '[.[]|select(.image=="none")]|length' "$active/metadata.jsonl")
+embed_verdicts=$(jq -c '.catalogs | map_values(.verdict)' "$run/app-embed-report.json")
 jq -n --slurpfile before "$run/audit.before.jsonl.report.json" --slurpfile audit "$run/audit.jsonl.report.json" --slurpfile recovery "$run/recover/report.json" \
   --argjson rows "$rows" --argjson no_image "$no_image" --argjson swapped "$swapped" \
   --arg staged "$staged" --argjson published "$published" \
-  '{audit:{examined:$before[0].examined,carried_over:$before[0].carried_over,placeholders:([$audit[0].games[].placeholders]|add),recheck_examined:$audit[0].examined,recheck_carried_over:$audit[0].carried_over}, recovered:($recovery[0].games|map_values(.recovered)), missing:($recovery[0].games|map_values(.missing)), index:{rows:$rows,no_image:$no_image}, swapped:$swapped, catalog:{staged:$staged,published:$published}}' > "$run/summary.json"
+  --argjson embed_status "$embed_status" --argjson embed_verdicts "$embed_verdicts" \
+  '{audit:{examined:$before[0].examined,carried_over:$before[0].carried_over,placeholders:([$audit[0].games[].placeholders]|add),recheck_examined:$audit[0].examined,recheck_carried_over:$audit[0].carried_over}, recovered:($recovery[0].games|map_values(.recovered)), missing:($recovery[0].games|map_values(.missing)), index:{rows:$rows,no_image:$no_image}, swapped:$swapped, catalog:{staged:$staged,published:$published}, embed:{status:$embed_status, verdicts:$embed_verdicts}}' > "$run/summary.json"
 printf 'card-refresh summary: %s\n' "$(jq -c . "$run/summary.json")"
+if [[ $embed_status == 4 ]]; then exit 4; fi
