@@ -60,6 +60,9 @@ case $sub in
   catalog-mark)
     mkdir -p "$out"
     jq '.catalogs += [{"id":"stub-revision"}]' "$CATALOGS/index.json" > "$out/index.json"
+    # A revision's file can arrive as a hard link of the previous one: writing it in place would
+    # change the published revision too. LINK_EMBEDDED_AT plants exactly that link.
+    [[ -z ${LINK_EMBEDDED_AT:-} ]] || ln "$LINK_EMBEDDED_AT" "$out/embedded-at.json"
     exit "${MARK_EXIT:-0}"
     ;;
   *)
@@ -121,7 +124,8 @@ case $url in
     fi
     ;;
   */identify*)
-    echo '{"hits":[{"ct_id":370861}]}'
+    # IDENTIFY_CT_ID lets a case answer with a card that is not the one the run planted.
+    echo "{\"hits\":[{\"ct_id\":${IDENTIFY_CT_ID:-370861}}]}"
     ;;
   *)
     echo '{}'
@@ -475,5 +479,74 @@ run_daily "$dir" RUN_KEEP_DAYS=2 || status=$?
 [[ $status == 0 ]] || fail "case q: exit status $status, wanted 0"
 [[ ! -e $runs/$recent ]] || fail "case q: RUN_KEEP_DAYS=2 kept a five-day-old run folder"
 note_ok "case q: RUN_KEEP_DAYS sets how long a run folder is kept"
+
+# r. embedded-at.json is written through a temporary file: catalog-mark may hand the new revision a
+# hard link of the previous one, and writing that in place would rewrite the published revision too.
+dir=$(new_sandbox case-r-embedded-at)
+prev=$dir/catalogs-root/20251231-auto-cards
+mkdir -p "$prev"
+printf '{"runStart":"2025-12-31T00:00:00Z"}\n' > "$prev/embedded-at.json"
+status=0
+run_daily "$dir" LINK_EMBEDDED_AT="$prev/embedded-at.json" || status=$?
+[[ $status == 0 ]] || fail "case r: exit status $status, wanted 0"
+mapfile -t revs < <(find "$dir/catalogs-root" -mindepth 1 -maxdepth 1 -type d ! -name '20251231-auto-cards' | sort)
+[[ ${#revs[@]} == 1 ]] || fail "case r: expected the one new revision, found ${#revs[@]}"
+new_at=${revs[0]}/embedded-at.json
+[[ -f $new_at ]] || fail "case r: the new revision holds no embedded-at.json"
+[[ $(jq -r .runStart "$prev/embedded-at.json") == 2025-12-31T00:00:00Z ]] \
+  || fail "case r: writing the new revision changed the previous one"
+[[ $(jq -r .runStart "$new_at") != 2025-12-31T00:00:00Z ]] \
+  || fail "case r: the new revision kept the previous run's stamp"
+[[ ! $prev/embedded-at.json -ef $new_at ]] || fail "case r: both revisions share one file"
+note_ok "case r: embedded-at.json goes through a temporary file"
+
+# s. the worker answers with a card that is not the one the run planted: the previous drop-ins come
+# back and the run exits 1.
+dir=$(new_sandbox case-s-identify)
+dropins=$dir/home/.config/systemd/user/nezopt-cardscan-rs.service.d
+mkdir -p "$dropins"
+printf '# Previous CDN_MILO=%s/old\n[Service]\nEnvironment=CDN_MILO=%s/old\n' "$dir/index-root" "$dir/index-root" \
+  > "$dropins/60-index.conf"
+echo 'previous extra' > "$dropins/60-index-prev.conf"
+status=0
+run_daily "$dir" IDENTIFY_CT_ID=999999 || status=$?
+[[ $status == 1 ]] || fail "case s: exit status $status, wanted 1"
+grep -q '^swap failed; restoring previous drop-ins$' "$dir/daily.out" || fail "case s: no rollback reported"
+wanted="# Previous CDN_MILO=$dir/index-root/old
+[Service]
+Environment=CDN_MILO=$dir/index-root/old"
+[[ $(cat "$dropins/60-index.conf") == "$wanted" ]] || fail "case s: previous drop-ins not restored"
+[[ -e $dropins/60-index-prev.conf ]] || fail "case s: extra previous drop-in not restored"
+if [[ -e $dir/catalogs-root/current ]]; then fail "case s: published"; fi
+note_ok "case s: a wrong identify answer rolls the swap back"
+
+# t. index retention: the live index and the new one are never removed, however early they sit in the
+# tracked list; only the tracked ones past the newest five go.
+dir=$(new_sandbox case-t-index-retention)
+date_id=$(date -u +%Y%m%d)
+live=$dir/index-root/cdn_milo_live
+mkdir -p "$live" "$dir/index-root/cdn_milo_old1" "$dir/index-root/cdn_milo_old2" \
+  "$dir/index-root/cdn_milo_keep1" "$dir/index-root/cdn_milo_keep2" "$dir/index-root/cdn_milo_keep3"
+printf '{"id":"1","image":"stub.jpg"}\n' > "$live/metadata.jsonl"
+printf '%s\n' "$dir/index-root/cdn_milo_$date_id" "$live" "$dir/index-root/cdn_milo_old1" \
+  "$dir/index-root/cdn_milo_old2" "$dir/index-root/cdn_milo_keep1" "$dir/index-root/cdn_milo_keep2" \
+  "$dir/index-root/cdn_milo_keep3" > "$dir/state/indexes.txt"
+status=0
+run_daily "$dir" BASE_INDEX="$live" || status=$?
+[[ $status == 0 ]] || fail "case t: exit status $status, wanted 0"
+[[ -f $dir/index-root/cdn_milo_$date_id/metadata.jsonl ]] || fail "case t: the new index was removed"
+[[ -f $live/metadata.jsonl ]] || fail "case t: the live index was removed"
+[[ ! -e $dir/index-root/cdn_milo_old1 ]] || fail "case t: a tracked index past the newest five was kept"
+for keep in old2 keep1 keep2 keep3; do
+  [[ -d $dir/index-root/cdn_milo_$keep ]] || fail "case t: cdn_milo_$keep was removed"
+done
+mapfile -t kept < "$dir/state/indexes.txt"
+[[ ${#kept[@]} == 7 ]] || fail "case t: indexes.txt is not the kept list"
+kept_list=$(printf '%s\n' "${kept[@]}")
+grep -qxF "$live" <<< "$kept_list" || fail "case t: the live index left the tracked list"
+grep -qxF "$dir/index-root/cdn_milo_$date_id" <<< "$kept_list" \
+  || fail "case t: the new index left the tracked list"
+if grep -qxF "$dir/index-root/cdn_milo_old1" <<< "$kept_list"; then fail "case t: a removed index is still tracked"; fi
+note_ok "case t: index retention never takes the live or the new index"
 
 echo "all cases passed"
