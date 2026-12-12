@@ -180,12 +180,18 @@ if [[ -n $staged && $dry == 0 && ${CARDRAILS_CATALOG_AUTOPUBLISH:-0} == 1 && $em
 fi
 [[ -z $staged ]] || echo "catalog staged: $staged published=$published"
 # Unpublished nightly revisions pile up while publishing waits for the owner: keep the newest 3, never the live one.
+# The live one is met as the directory it is, not as path text: a symlinked or doubled-slash CATALOGS_ROOT spells
+# the same revision two ways, and comparing the spellings deletes the revision the app serves.
 if [[ $dry == 0 ]]; then
-  live_catalogs=$(readlink -f "$catalogs_root/current")
-  mapfile -t autos < <(find "$catalogs_root" -mindepth 1 -maxdepth 1 -type d -name '*-auto-cards*' | sort)
-  for ((i=0; i<${#autos[@]}-3; i++)); do
-    [[ ${autos[i]} == "$live_catalogs" ]] || rm -rf -- "${autos[i]}"
-  done
+  mapfile -t autos < <(find -H "$catalogs_root" -mindepth 1 -maxdepth 1 -type d -name '*-auto-cards*' | sort)
+  current=$catalogs_root/current
+  if [[ -d $current ]]; then
+    for ((i=0; i<${#autos[@]}-3; i++)); do
+      [[ ${autos[i]} -ef $current ]] || rm -rf -- "${autos[i]}"
+    done
+  elif (( ${#autos[@]} )) || [[ -L $current ]]; then
+    echo "catalog cleanup skipped: no live catalog revision at $current" >&2
+  fi
 fi
 active=$base
 [[ ! -d $new ]] || active=$new

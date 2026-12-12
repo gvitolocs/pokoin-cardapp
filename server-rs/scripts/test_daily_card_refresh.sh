@@ -171,6 +171,16 @@ summary_path() {
   printf '%s\n' "${found[0]}"
 }
 
+# Four nightly revisions of a catalogs root. The run stages a revision of its own, so a cleanup meets five:
+# `current` on the oldest, the live one and the newest three stay and the one in between goes.
+seed_catalogs() {
+  local dir=$1 root=$2 i
+  for i in 1 2 3 4; do
+    mkdir -p "$root/2026010$i-auto-cards"
+    echo "revision $i" > "$root/2026010$i-auto-cards/marker"
+  done
+}
+
 # a. all succeed: the log shows app_embed, then catalog-mark, then the service restart; exit 0;
 # summary has embed.status 0.
 dir=$(new_sandbox case-a)
@@ -331,5 +341,54 @@ summary=$(summary_path "$dir")
 [[ $(readlink -f "$dir/catalogs-root/current") == "$(jq -r .catalog.staged "$summary")" ]] \
   || fail "case j: current does not point at the staged revision"
 note_ok "case j: pinned does not hold the publish back, heldBackBy empty"
+
+# k. a catalogs root behind a symlink: the live revision and the newest three stay, the one in between goes.
+dir=$(new_sandbox case-k-symlink-root)
+seed_catalogs "$dir" "$dir/catalogs-root"
+ln -s "$dir/catalogs-root/20260101-auto-cards" "$dir/catalogs-root/current"
+ln -s "$dir/catalogs-root" "$dir/catalogs-root-link"
+status=0
+run_daily "$dir" CATALOGS_ROOT="$dir/catalogs-root-link" || status=$?
+[[ $status == 0 ]] || fail "case k: exit status $status, wanted 0"
+[[ -f $dir/catalogs-root/20260101-auto-cards/marker ]] || fail "case k: the live revision was deleted"
+[[ ! -e $dir/catalogs-root/20260102-auto-cards ]] || fail "case k: the revision that should go is still there"
+for i in 3 4; do
+  [[ -f $dir/catalogs-root/2026010$i-auto-cards/marker ]] || fail "case k: a newest revision was deleted"
+done
+[[ $(find -H "$dir/catalogs-root" -mindepth 1 -maxdepth 1 -type d -name '*-auto-cards*' | wc -l) == 4 ]] \
+  || fail "case k: the run left an unexpected number of revisions"
+note_ok "case k: a symlinked root keeps the live revision and the newest three"
+
+# l. a catalogs root with a doubled slash: the same revision spelled two ways, and the live one still stays.
+dir=$(new_sandbox case-l-doubled-slash)
+seed_catalogs "$dir" "$dir/catalogs-root"
+ln -s "$dir/catalogs-root/20260101-auto-cards" "$dir/catalogs-root/current"
+status=0
+run_daily "$dir" CATALOGS_ROOT="$dir/catalogs-root//" || status=$?
+[[ $status == 0 ]] || fail "case l: exit status $status, wanted 0"
+[[ -f $dir/catalogs-root/20260101-auto-cards/marker ]] || fail "case l: the live revision was deleted"
+[[ ! -e $dir/catalogs-root/20260102-auto-cards ]] || fail "case l: the revision that should go is still there"
+for i in 3 4; do
+  [[ -f $dir/catalogs-root/2026010$i-auto-cards/marker ]] || fail "case l: a newest revision was deleted"
+done
+[[ $(find -H "$dir/catalogs-root" -mindepth 1 -maxdepth 1 -type d -name '*-auto-cards*' | wc -l) == 4 ]] \
+  || fail "case l: the run left an unexpected number of revisions"
+note_ok "case l: a doubled slash keeps the live revision and the newest three"
+
+# m. a `current` that resolves to no directory: nothing is deleted and one line says so.
+dir=$(new_sandbox case-m-dangling-current)
+seed_catalogs "$dir" "$dir/catalogs-root"
+ln -s "$dir/catalogs-root/gone" "$dir/catalogs-root/current"
+status=0
+run_daily "$dir" || status=$?
+[[ $status == 0 ]] || fail "case m: exit status $status, wanted 0"
+for i in 1 2 3 4; do
+  [[ -f $dir/catalogs-root/2026010$i-auto-cards/marker ]] || fail "case m: a revision went behind a dangling current"
+done
+[[ $(find -H "$dir/catalogs-root" -mindepth 1 -maxdepth 1 -type d -name '*-auto-cards*' | wc -l) == 5 ]] \
+  || fail "case m: a revision went behind a dangling current"
+skips=$(grep -c 'catalog cleanup skipped' "$dir/daily.out" || true)
+[[ $skips == 1 ]] || fail "case m: the skip is named $skips times, wanted once"
+note_ok "case m: a dangling current deletes nothing and says so"
 
 echo "all cases passed"
